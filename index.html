@@ -34,6 +34,7 @@
   .chip.on, #auto.on { background:#2a2110; border-color:var(--acc); color:var(--acc); }
   .sl { display:grid; grid-template-columns:70px 1fr; align-items:center; gap:8px; margin:6px 0; }
   .sl label { color:var(--dim); font-size:13px; }
+  select { width:100%; font:inherit; color:var(--txt); background:var(--card); border:1px solid var(--line); border-radius:10px; padding:11px; }
   input[type=range] { width:100%; accent-color:var(--acc); }
   #demoBox { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:12px; margin-top:12px; }
   #log { background:#050607; color:#9fb0c0; font:11px/1.4 ui-monospace,monospace; padding:8px; border-radius:8px; max-height:200px; overflow:auto; white-space:pre-wrap; margin-top:10px; }
@@ -67,7 +68,10 @@
   <button id="auto" style="width:100%">Auto drive</button>
 </div>
 
-<div class="lbl">Engine</div>
+<div class="lbl">Car</div>
+<select id="car"></select>
+
+<div class="lbl">Engine sound</div>
 <div class="chips" id="engines"></div>
 
 <div class="lbl">Sound</div>

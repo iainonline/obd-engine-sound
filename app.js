@@ -8,9 +8,18 @@ const ENGINES = [
   ['v8', 'V8 muscle'], ['v8flat', 'V8 supercar'], ['flat6', 'Flat-6'],
 ];
 
+// Redlines are approximate; they only set the gauge and the demo shift points.
+const CARS = {
+  metris2021: { name: 'Mercedes Metris 2021 (2.0L turbo)', redline: 6250, engine: 'turbo4' },
+  other: { name: 'Other car', redline: 6800, engine: null },
+};
+
 // ---------- settings ----------
-const defaults = { engine: 'v8', vol: 0.8, pitch: 1, rasp: 0.5, burble: 0.6, bg: true };
-const cfg = Object.assign({}, defaults, JSON.parse(localStorage.getItem('cfg') || '{}'));
+const defaults = { car: 'metris2021', engine: 'turbo4', vol: 0.8, pitch: 1, rasp: 0.5, burble: 0.6, bg: true };
+const saved = JSON.parse(localStorage.getItem('cfg') || '{}');
+if (!saved.car) delete saved.engine; // settings from before the car option: take the car's sound
+const cfg = Object.assign({}, defaults, saved);
+const car = () => CARS[cfg.car] || CARS.other;
 const saveCfg = () => localStorage.setItem('cfg', JSON.stringify(cfg));
 
 // ---------- logging ----------
@@ -353,7 +362,7 @@ function startDemo() {
       $('#thr').value = thr * 100;
     }
     demo.thr = thr;
-    const idle = 850, red = 6800;
+    const idle = 850, red = car().redline;
     const accel = demo.gear > 0 ? ACCEL[demo.gear] : 0;
     demo.speed += (thr * accel - (2.2 + demo.speed * 0.025) * (1 - thr * 0.8)) * dt;
     demo.speed = Math.max(0, demo.speed);
@@ -361,7 +370,7 @@ function startDemo() {
     if (demo.gear === 1 && demo.speed < 18) coupled = Math.max(coupled, idle + thr * 3600);
     const target = Math.max(idle, coupled);
     demo.rpm += (target - demo.rpm) * (1 - Math.exp(-dt * (thr > 0.5 ? 9 : 5)));
-    if (demo.rpm > 6300 && demo.gear < 6) { demo.gear++; demo.rpm *= 0.68; }
+    if (demo.rpm > red - 500 && demo.gear < 6) { demo.gear++; demo.rpm *= 0.68; }
     else if (demo.gear > 1 && ((demo.speed * RATIO[demo.gear - 1] < red - 800 && demo.rpm < 1400) || (thr > 0.8 && demo.rpm < 2600))) { demo.gear--; demo.rpm = Math.min(red, demo.speed * RATIO[demo.gear]); }
     const r = Math.min(red, demo.rpm);
     setRpmSample(Math.round(r / 4) * 4);
@@ -395,6 +404,16 @@ ENGINES.forEach(([k, n]) => {
 function markEngine() { chips.querySelectorAll('.chip').forEach((b) => b.classList.toggle('on', b.dataset.k === cfg.engine)); }
 markEngine();
 
+const sel = $('#car');
+Object.entries(CARS).forEach(([k, c]) => sel.add(new Option(c.name, k)));
+sel.value = cfg.car;
+sel.onchange = () => {
+  cfg.car = sel.value;
+  if (car().engine) cfg.engine = car().engine;
+  saveCfg(); markEngine();
+  A.node && A.node.port.postMessage({ profile: cfg.engine });
+};
+
 [['vol', 'vol'], ['pitch', 'pitch'], ['rasp', 'rasp'], ['burble', 'burble']].forEach(([id, key]) => {
   const el = $('#' + id);
   el.value = cfg[key];
@@ -426,14 +445,14 @@ function draw() {
   g.setTransform(dpr, 0, 0, dpr, 0, 0);
   g.clearRect(0, 0, w, h);
   const cx = w / 2, cy = h * 0.55, R = Math.min(w, h * 1.1) * 0.42;
-  const max = Math.ceil(Math.max(6000, V.maxRpm * 1.1) / 1000) * 1000;
+  const max = Math.ceil(Math.max(car().redline, V.maxRpm * 1.05) / 1000) * 1000;
   const a0 = Math.PI * 0.75, span = Math.PI * 1.5;
   const rpm = V.rpmShown || 0;
   g.lineCap = 'round';
   g.lineWidth = 14; g.strokeStyle = '#1b2027';
   g.beginPath(); g.arc(cx, cy, R, a0, a0 + span); g.stroke();
   const frac = clamp(rpm / max, 0, 1);
-  g.strokeStyle = frac > 0.85 ? '#ff5a4d' : '#ffb020';
+  g.strokeStyle = rpm > car().redline * 0.9 ? '#ff5a4d' : '#ffb020';
   g.beginPath(); g.arc(cx, cy, R, a0, a0 + span * frac); g.stroke();
   g.fillStyle = '#7d8794'; g.font = '12px system-ui'; g.textAlign = 'center'; g.textBaseline = 'middle';
   for (let k = 0; k <= max; k += 1000) {
