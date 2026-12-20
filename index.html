@@ -38,6 +38,11 @@
   input[type=range] { width:100%; accent-color:var(--acc); }
   #demoBox { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:12px; margin-top:12px; }
   #log { background:#050607; color:#9fb0c0; font:11px/1.4 ui-monospace,monospace; padding:8px; border-radius:8px; max-height:200px; overflow:auto; white-space:pre-wrap; margin-top:10px; }
+  #dash { position:fixed; inset:0; z-index:10; background:#07090b; display:flex; flex-direction:column; }
+  #dash[hidden] { display:none; }
+  #dashCv { flex:1; min-height:0; height:auto; }
+  .dbar { display:flex; gap:8px; justify-content:center; padding:6px; }
+  .dbar button { padding:6px 16px; font-size:13px; }
   .note { color:var(--dim); font-size:12px; margin-top:16px; }
 </style>
 </head>
@@ -48,14 +53,15 @@
 <canvas id="gauge"></canvas>
 <div class="bar"><i id="vEff"></i></div>
 <div class="tiles">
-  <div class="tile"><b id="vSpeed">–</b><span>km/h</span></div>
+  <div class="tile"><b id="vSpeed">–</b><span id="uSpeed">km/h</span></div>
   <div class="tile"><b id="vThr">–</b><span>throttle %</span></div>
   <div class="tile"><b id="vLoad">–</b><span>load %</span></div>
-  <div class="tile"><b id="vCool">–</b><span>coolant °C</span></div>
+  <div class="tile"><b id="vCool">–</b><span id="uTemp">coolant °C</span></div>
 </div>
 
 <div class="btns">
   <button id="connect" class="primary wide">Connect OBD reader</button>
+  <button id="dashBtn" class="wide">Open dashboard</button>
   <button id="demo">Demo (no car)</button>
   <button id="stop">Disconnect</button>
   <button id="mute" class="wide">Mute</button>
@@ -85,7 +91,13 @@
 <pre id="log" hidden></pre>
 <p class="note">Pair the phone with your car's Bluetooth audio as normal, then connect the reader here. The reader uses BLE, so both work at once. Use only when parked or as a passenger-safe setup.</p>
 
+<div id="dash" hidden>
+  <canvas id="dashCv"></canvas>
+  <div class="dbar"><button id="dashClose">Close</button><button id="dashZero">Zero G</button><button id="dashUnits">Units</button></div>
+</div>
+
 <audio id="sink" playsinline></audio>
 <script src="app.js"></script>
+<script src="dash.js"></script>
 </body>
 </html>

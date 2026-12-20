@@ -35,6 +35,7 @@ const V = {
   source: null, // 'obd' | 'demo'
   rpm: 0, rpmVel: 0, rpmAt: 0,
   speed: null, thr: null, load: null, coolant: null,
+  map: null, baro: null, intake: null, fuel: null, volts: null,
   thrMin: 100, thrMax: 0,
   effort: 0, effortHist: [],
   burbleAmt: 0, lastHard: 0,
@@ -310,13 +311,21 @@ async function initElm(my) {
 async function pollLoop(my) {
   V.source = 'obd';
   setStatus('Live — ' + (obd.dev.name || 'reader'), 'ok');
-  const seq = ['0C', '0C', '11', '0C', '0D', '0C', '04', '0C', '05'];
+  const slow = ['0B', '05', '0B', '0F', '0B', '2F', '0B', '33', '0B', 'RV'];
+  const seq = ['0C', '11', '0C', '0D', '0C', '04', '0C', 'slow'];
+  let n = 0;
   const fails = {};
   let i = 0, ok = 0;
   while (my === session && obd.alive) {
-    const pid = seq[i++ % seq.length];
+    let pid = seq[i++ % seq.length];
+    if (pid === 'slow') pid = slow[n++ % slow.length];
     if ((fails[pid] || 0) >= 4 && pid !== '0C' && i % 60 !== 0) { await sleep(0); continue; }
     try {
+      if (pid === 'RV') { // battery voltage, measured by the reader itself
+        const v = parseFloat(await obd.send('ATRV', 2500));
+        if (v > 0) V.volts = v;
+        continue;
+      }
       const r = await obd.send('01' + pid, 2500);
       const b = parsePid(r, pid);
       if (!b) { fails[pid] = (fails[pid] || 0) + 1; if (pid === '0C') { setStatus('No RPM from car — ignition on / engine running?', 'warn'); await sleep(300); } continue; }
@@ -326,6 +335,10 @@ async function pollLoop(my) {
       else if (pid === '11') V.thr = b[0] * 100 / 255;
       else if (pid === '04') V.load = b[0] * 100 / 255;
       else if (pid === '05') V.coolant = b[0] - 40;
+      else if (pid === '0B') V.map = b[0];
+      else if (pid === '0F') V.intake = b[0] - 40;
+      else if (pid === '2F') V.fuel = b[0] * 100 / 255;
+      else if (pid === '33') V.baro = b[0];
     } catch (e) {
       log(e.message);
       if (!obd.alive) break;
@@ -349,7 +362,7 @@ const ACCEL = [0, 24, 17, 12.5, 9.5, 7.5, 6];
 function startDemo() {
   if (obd) { session++; obd.disconnect(); }
   demo.on = true; demo.speed = 0; demo.gear = 1; demo.rpm = 900; V.source = 'demo';
-  V.thr = 0; V.load = 25; V.coolant = 88; V.thrMin = 0; V.thrMax = 100;
+  V.thr = 0; V.load = 25; V.coolant = 88; V.intake = 31; V.fuel = 62; V.volts = 14.1; V.baro = 101; V.thrMin = 0; V.thrMax = 100;
   $('#demoBox').hidden = false;
   setStatus('Demo mode — no car needed', 'ok');
   let last = performance.now();
@@ -375,6 +388,7 @@ function startDemo() {
     const r = Math.min(red, demo.rpm);
     setRpmSample(Math.round(r / 4) * 4);
     V.speed = Math.round(demo.speed);
+    V.map = 35 + thr * 150;
     V.thr = 5 + thr * 90; V.thrMin = 5; V.thrMax = 95;
     V.load = clamp(20 + thr * 70 - (demo.rpm > 1500 && thr < 0.05 ? 15 : 0), 5, 100);
   }, 40);
@@ -464,14 +478,16 @@ function draw() {
   g.fillStyle = '#7d8794'; g.font = '13px system-ui';
   g.fillText('RPM', cx, cy + R * 0.3);
   const f = (v, d = 0) => (v === null || v === undefined ? '–' : v.toFixed(d));
-  $('#vSpeed').textContent = f(V.speed);
+  $('#vSpeed').textContent = f(spd(V.speed));
+  $('#uSpeed').textContent = imperial() ? 'mph' : 'km/h';
+  $('#uTemp').textContent = imperial() ? 'coolant °F' : 'coolant °C';
   $('#vThr').textContent = f(V.thr);
   $('#vLoad').textContent = f(V.load);
-  $('#vCool').textContent = f(V.coolant);
+  $('#vCool').textContent = f(tmp(V.coolant));
   $('#vEff').style.width = Math.round(V.effort * 100) + '%';
   requestAnimationFrame(draw);
 }
-requestAnimationFrame(draw);
+window.addEventListener('load', () => requestAnimationFrame(draw));
 setInterval(audioTick, 40);
 
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
