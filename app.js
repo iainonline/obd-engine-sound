@@ -142,38 +142,54 @@ const BLE_SERVICES = [0xfff0, 0xffe0, 0xffe5, 0xffb0, 0xfee0, 0x18f0,
   '49535343-fe7d-4ae5-8fa9-9fafd205e455',
   'ba11f08c-5f14-0b0d-1080-007cbe238851'];
 
+const short = (u) => u.replace(/^0000(\w{4})-0000-1000-8000-00805f9b34fb$/, '$1');
+
 class Obd {
   constructor() {
     this.dec = new TextDecoder(); this.enc = new TextEncoder();
-    this.buf = ''; this.pending = null; this.alive = false; this.cw = null; this.cn = null;
+    this.buf = ''; this.pending = null; this.alive = false; this.cw = null; this.noResp = false;
   }
   async connect(device) {
     this.dev = device;
     const server = await device.gatt.connect();
-    let notify = null, write = null;
-    for (const s of await server.getPrimaryServices()) {
+    const notifies = [], writes = [];
+    for (const svc of await server.getPrimaryServices()) {
       let chars = [];
-      try { chars = await s.getCharacteristics(); } catch (e) { continue; }
+      try { chars = await svc.getCharacteristics(); } catch (e) { continue; }
       for (const c of chars) {
         const p = c.properties;
-        log(`svc ${s.uuid} chr ${c.uuid} ${Object.keys(p).filter((k) => p[k]).join(',')}`);
-        if (!notify && (p.notify || p.indicate)) notify = c;
-        if (!write && (p.write || p.writeWithoutResponse) && !(p.notify && p.write && false)) {
-          if (!write || c.service === (notify && notify.service)) write = c;
-        }
+        const flags = ['read', 'write', 'writeWithoutResponse', 'notify', 'indicate'].filter((k) => p[k]);
+        log(`chr ${short(c.uuid)} (svc ${short(svc.uuid)}) ${flags.join(',')}`);
+        if (p.notify || p.indicate) notifies.push(c);
+        if (p.write || p.writeWithoutResponse) writes.push(c);
       }
     }
-    // prefer a write char in the same service as notify
-    if (notify) {
-      for (const c of await notify.service.getCharacteristics()) {
-        if (c.properties.write || c.properties.writeWithoutResponse) { write = c; break; }
-      }
+    for (const c of notifies) {
+      try {
+        await c.startNotifications();
+        c.addEventListener('characteristicvaluechanged', (e) => this.onNotify(e));
+      } catch (e) { log(`notify ${short(c.uuid)}: ${e.message}`); }
     }
-    if (!notify || !write) throw new Error('No serial-style BLE characteristics found on this device');
-    this.cn = notify; this.cw = write;
-    await notify.startNotifications();
-    notify.addEventListener('characteristicvaluechanged', (e) => this.onNotify(e));
     this.alive = true;
+    await this.findWriter(writes);
+  }
+  // Try each writable characteristic until the reader actually answers.
+  async findWriter(writes) {
+    // write-only characteristics first, the usual TX side of a BLE serial link
+    writes.sort((a, b) => Number(a.properties.notify) - Number(b.properties.notify));
+    for (const c of writes) {
+      for (const noResp of [true, false]) {
+        if (noResp ? !c.properties.writeWithoutResponse : !c.properties.write) continue;
+        this.cw = c; this.noResp = noResp;
+        try {
+          const r = await this.send('ATI', 2000);
+          log(`using ${short(c.uuid)}: ${r.replace(/\n/g, ' ')}`);
+          return;
+        } catch (e) { log(`no answer on ${short(c.uuid)}${noResp ? ' (no response)' : ''}`); }
+      }
+    }
+    this.alive = false;
+    throw new Error('reader did not answer. Unplug it, plug it back in and retry');
   }
   onNotify(e) {
     this.buf += this.dec.decode(e.target.value);
@@ -189,10 +205,9 @@ class Obd {
   }
   async write(str) {
     const data = this.enc.encode(str);
-    const noResp = this.cw.properties.writeWithoutResponse;
     for (let i = 0; i < data.length; i += 20) {
       const chunk = data.slice(i, i + 20);
-      if (noResp) await this.cw.writeValueWithoutResponse(chunk);
+      if (this.noResp) await this.cw.writeValueWithoutResponse(chunk);
       else await this.cw.writeValue(chunk);
     }
   }
