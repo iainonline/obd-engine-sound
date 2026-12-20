@@ -5,11 +5,13 @@
 // each layer: [file, loop start s, loop end s, rpm the clip is treated as recorded at]
 // optional: pops (overrun crackle), horn / brake / start as [file, from s, length s]
 const SAMPLE_SETS = {
-  v8real: { pops: true, idle: ['v8_idle', 5.8, 11.2, 850], mid: ['v8_mid', 1.6, 8.6, 2600], high: ['v8_high', 4.8, 7.0, 4400] },
-  t4real: { pops: true, idle: ['t4_idle', 8.3, 11.7, 850], mid: ['t4_mid', 4.4, 6.4, 2600], high: ['t4_high', 5.9, 7.9, 4400] },
-  truck: { idle: ['tk_idle_2', 8.5, 14.5, 850], mid: ['tk_mid_1', 4.2, 10.2, 2600], high: ['tk_high_1', 2.2, 8.2, 4400],
+  v8real: { pops: true, cyl: 8, idle: ['v8_idle', 5.8, 11.2, 850], mid: ['v8_mid', 1.6, 8.6, 2600], high: ['v8_high', 4.8, 7.0, 4400] },
+  t4real: { pops: true, cyl: 4, idle: ['t4_idle', 8.3, 11.7, 850], mid: ['t4_mid', 4.4, 6.4, 2600], high: ['t4_high', 5.9, 7.9, 4400] },
+  truck: { cyl: 6, idle: ['tk_idle_2', 8.5, 14.5, 850], mid: ['tk_mid_1', 4.2, 10.2, 2600], high: ['tk_high_1', 2.2, 8.2, 4400],
     horn: ['tk_horn', 11.3, 2.2], brake: ['tk_air', 15.4, 1.8], start: ['tk_start', 0, 5] },
-  train: { gain: 1.6, open: true, idle: ['tr_idle_2', 11.7, 17.7, 850], mid: ['tr_mid_2', 7.4, 13.4, 2600], high: ['tr_high_1', 1.2, 7.2, 4400],
+  // Iain's van: the turbo-4 recordings played a little deeper, with some diesel-truck grunt always mixed in
+  van: { pops: true, cyl: 4, deeper: 1.12, grunt: 0.3, idle: ['t4_idle', 8.3, 11.7, 850], mid: ['t4_mid', 4.4, 6.4, 2600], high: ['t4_high', 5.9, 7.9, 4400] },
+  train: { cyl: 2, gain: 1.6, open: true, idle: ['tr_idle_2', 11.7, 17.7, 850], mid: ['tr_mid_2', 7.4, 13.4, 2600], high: ['tr_high_1', 1.2, 7.2, 4400],
     horn: ['tr_horn', 0.1, 2.6], start: ['tr_horn', 0.1, 2.6] },
 };
 
@@ -32,31 +34,62 @@ function makeLoop(ctx, buf, from, to, fade = 0.3) {
   return out;
 }
 
-// sharp individual bangs: short slices of an exhaust recording plus a low thump
-function makeBangs(ctx, buf, count = 10) {
-  const sr = buf.sampleRate, src = buf.getChannelData(0), out = [];
-  let top = 0;
-  for (const v of src) top = Math.max(top, Math.abs(v));
+// Overrun pops, built the way a real one happens: unburnt fuel ignites in the exhaust, giving a
+// near-instant crack (a few ms of broadband pressure), then the pipe rings at its resonances for
+// a few tens of ms. No low sine thump, so they stay crisp on small speakers instead of booming.
+function makeBangs(ctx, buf, count = 12) {
+  const sr = ctx.sampleRate, out = [];
   for (let k = 0; k < count; k++) {
-    const len = Math.floor(sr * (0.18 + 0.16 * Math.random())), b = ctx.createBuffer(1, len, sr), d = b.getChannelData(0);
-    const from = Math.floor(Math.random() * Math.max(1, Math.min(src.length, sr * 5) - len));
-    const hz = 55 + Math.random() * 60, tau = len * (0.16 + 0.08 * Math.random());
-    let lp = 0;
-    const a = 1 - Math.exp(-2 * Math.PI * 1100 / sr);
+    const len = Math.floor(sr * (0.09 + 0.07 * Math.random())), b = ctx.createBuffer(1, len, sr), d = b.getChannelData(0);
+    const crackLen = sr * (0.002 + 0.004 * Math.random());          // the crack itself: 2-6 ms
+    const pipes = [190 + Math.random() * 90, 430 + Math.random() * 160, 900 + Math.random() * 400]; // pipe modes
+    const ring = pipes.map((f, j) => {
+      const w = 2 * Math.PI * f / sr, r = Math.exp(-1 / (sr * (0.035 - j * 0.009)));
+      return { w, r, k: (1 - r) * 2 * Math.sin(w) * 40 * (1 - j * 0.25), y1: 0, y2: 0 }; // k normalises the resonance gain
+    });
+    let hp = 0, prev = 0, peak = 0;
     for (let i = 0; i < len; i++) {
-      const env = Math.min(1, i / (sr * 0.008)) * Math.exp(-i / tau) * Math.min(1, (len - i) / (sr * 0.02));
-      lp += a * (src[from + i] / (top || 1) - lp);
-      d[i] = (lp * 1.3 + Math.sin(2 * Math.PI * hz * i / sr) * 0.55) * env * 0.7;
+      const nz = Math.random() * 2 - 1;
+      hp = 0.85 * (hp + nz - prev); prev = nz;                       // brighten the noise
+      const exc = i < crackLen ? hp * (1 - i / crackLen) * (i < 12 ? i / 12 : 1) : 0;
+      let s = exc * 0.9;
+      for (const m of ring) { const y = exc * m.k + 2 * m.r * Math.cos(m.w) * m.y1 - m.r * m.r * m.y2; m.y2 = m.y1; m.y1 = y; s += y; }
+      s += hp * 0.08 * Math.exp(-i / (sr * 0.018));                  // hiss of gas leaving the tailpipe
+      d[i] = Math.tanh(s * 2.2) * Math.min(1, (len - i) / (sr * 0.01));
+      peak = Math.max(peak, Math.abs(d[i]));
     }
+    for (let i = 0; i < len; i++) d[i] *= 0.8 / (peak || 1);
     out.push(b);
   }
   return out;
 }
 
 function createSampler(ctx, dest) {
+  const bq = (type, f, gain = 0, Q = 1) => { const b = ctx.createBiquadFilter(); b.type = type; b.frequency.value = f; b.gain.value = gain; b.Q.value = Q; return b; };
   const tone = ctx.createBiquadFilter(), level = ctx.createGain(), duck = ctx.createGain();
   tone.type = 'lowpass'; level.gain.value = 0;
-  tone.connect(duck).connect(level).connect(dest);
+  // character without bass (the way racing games do it):
+  //  - on-load "bark": mids and presence come up with throttle, so working hard sounds different from cruising
+  //  - order peaks: narrow boosts that follow the 2nd-4th harmonics of the firing note, so the engine's
+  //    pitch reads clearly on small speakers
+  //  - idle shelf: less low end at idle, where loops are boomiest
+  const bark = bq('peaking', 1100, 0, 1), sheen = bq('highshelf', 2500, 0), idleShelf = bq('lowshelf', 160, 0);
+  const orders = [2, 3, 4].map(() => bq('peaking', 200, 0, 5));
+  let node = tone;
+  for (const f of [idleShelf, bark, sheen, ...orders]) { node.connect(f); node = f; }
+  node.connect(duck).connect(level).connect(dest);
+  // intake roar: filtered noise that pulses with each firing
+  const nb = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate), nd = nb.getChannelData(0);
+  for (let i = 0; i < nd.length; i++) nd[i] = Math.random() * 2 - 1;
+  const roarSrc = ctx.createBufferSource(), roarBand = bq('bandpass', 800, 0, 2), roarGain = ctx.createGain(), roarPulse = ctx.createGain(), pulseOsc = ctx.createOscillator(), pulseDepth = ctx.createGain();
+  roarSrc.buffer = nb; roarSrc.loop = true; roarGain.gain.value = 0; roarPulse.gain.value = 0.8; pulseDepth.gain.value = 0.2;
+  pulseOsc.connect(pulseDepth).connect(roarPulse.gain);
+  roarSrc.connect(roarBand).connect(roarPulse).connect(roarGain).connect(duck);
+  roarSrc.start(); pulseOsc.start();
+  // pull-away grunt: the diesel truck's mid loop, low end removed, mixed in while pulling away
+  const gruntHp = bq('highpass', 150, 0, 0.7), gruntMid = bq('peaking', 700, 4, 1.2);
+  gruntHp.connect(gruntMid).connect(tone);
+  let grunt = null;
   const cache = new Map();
   let layers = null, pops = null, shots = {}, set = null, current = null, volume = 0.8;
 
@@ -106,6 +139,7 @@ function createSampler(ctx, dest) {
     if (!set || current !== key) return;
     const want = set;
     try {
+      if (!grunt) load('tk_mid_1').then((b) => { if (!grunt) grunt = loopSource(makeLoop(ctx, b, 4.2, 10.2), gruntHp); }).catch(() => {});
       const loops = await Promise.all([want.idle, want.mid, want.high].map((l) => load(l[0])));
       const extra = {
         pops: want.pops ? await load('pops') : null,
@@ -131,18 +165,37 @@ function createSampler(ctx, dest) {
     src.connect(g).connect(to); src.start(when, from, dur);
   }
 
-  function update({ rpm, eff, on, vol, pitch, burble }, t = ctx.currentTime) {
+  function update({ rpm, eff, on, vol, pitch, burble, launch = 0 }, t = ctx.currentTime) {
     volume = vol;
     const running = on && !!layers;
     level.gain.setTargetAtTime(running ? vol : 0, t, running ? 0.06 : 0.035);
     if (!layers) return;
     const wIdle = 1 - smooth(rpm, 1100, 1900), wHigh = smooth(rpm, 3300, 4500);
+    const deeper = set.deeper || 1;
     [wIdle, Math.max(0, 1 - wIdle - wHigh), wHigh].forEach((w, i) => {
       const l = layers[i];
       l.gain.gain.setTargetAtTime(Math.sqrt(w) * (0.55 + 0.75 * eff) * (set.gain || 1), t, 0.05);
-      l.src.playbackRate.setTargetAtTime(Math.min(1.8, Math.max(0.6, rpm / l.rpm)) * pitch, t, 0.06);
+      l.src.playbackRate.setTargetAtTime(Math.min(1.8, Math.max(0.55, rpm / (l.rpm * deeper))) * pitch, t, 0.06);
     });
-    tone.frequency.setTargetAtTime(set.open ? 16000 : Math.min(16000, 1400 + 9000 * Math.pow(eff, 0.8) + rpm * 0.6), t, 0.08);
+    tone.frequency.setTargetAtTime(set.open ? 16000 : Math.min(16000, 1400 + 9000 * Math.pow(eff, 0.8) + rpm * 0.6 + 2500 * launch), t, 0.08);
+    const work = Math.min(1, eff + launch * 0.5), plain = set.open; // the train keeps its own sound
+    bark.gain.setTargetAtTime(plain ? 0 : -2 + 7 * work, t, 0.08);
+    sheen.gain.setTargetAtTime(plain ? 0 : -3 + 6 * work, t, 0.08);
+    idleShelf.gain.setTargetAtTime(plain ? 0 : -6 * (1 - smooth(rpm, 900, 2500)), t, 0.1);
+    const f0 = Math.max(20, rpm / 60 * (set.cyl || 4) / 2 * pitch / deeper);
+    orders.forEach((f, i) => {
+      const hz = f0 * (i + 2), ok = hz > 90 && hz < 4000;
+      f.frequency.setTargetAtTime(Math.min(hz, 4000), t, 0.04);
+      f.gain.setTargetAtTime(plain || !ok ? 0 : 4 - i * 0.8, t, 0.08);
+    });
+    roarBand.frequency.setTargetAtTime(600 + 0.25 * rpm, t, 0.06);
+    pulseOsc.frequency.setTargetAtTime(Math.min(400, f0), t, 0.04);
+    roarGain.gain.setTargetAtTime(plain ? 0 : 0.06 * Math.pow(work, 1.5), t, 0.08);
+    if (grunt) {
+      const amt = current === 'truck' || current === 'train' ? 0 : Math.min(1, launch + (set.grunt || 0) * (0.4 + 0.6 * eff));
+      grunt.gain.gain.setTargetAtTime(amt * 0.75, t, 0.08);
+      grunt.src.playbackRate.setTargetAtTime(Math.min(1.6, Math.max(0.5, rpm / 2900)) * pitch, t, 0.06);
+    }
     if (pops) pops.gain.gain.setTargetAtTime(burble * 0.5, t, 0.07);
     // gurgle: random small pops while coasting, a bigger one now and then (called every 40 ms)
     if (running && set.pops && burble > 0.15 && t >= nextPop) {
@@ -185,5 +238,13 @@ function createSampler(ctx, dest) {
     else { pop(t + 0.16, 0.5); pop(t + 0.36, 0.35); }
   }
 
-  return { select, update, start, shift, play, crackle, loaded: ready, has: (kind) => !!shots[kind], ready: () => !!layers };
+  // a short, soft dip in level when the gearbox changes up while pulling away; deeper in the lower gears
+  function dip(gear, t = ctx.currentTime) {
+    if (!layers) return;
+    duck.gain.cancelScheduledValues(t);
+    duck.gain.setTargetAtTime(gear <= 2 ? 0.55 : 0.7, t, 0.015);
+    duck.gain.setTargetAtTime(1, t + 0.12, 0.06);
+  }
+
+  return { select, update, start, shift, dip, play, crackle, loaded: ready, has: (kind) => !!shots[kind], ready: () => !!layers };
 }

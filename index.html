@@ -62,7 +62,7 @@
 </style>
 </head>
 <body>
-<h1>OBD Engine Sound <small style="color:var(--dim);font-weight:400;font-size:12px">v12</small></h1>
+<h1>OBD Engine Sound <small style="color:var(--dim);font-weight:400;font-size:12px">v13</small></h1>
 <div class="row"><span id="dot" class="dot"></span><span id="status">Not connected</span></div>
 
 <canvas id="gauge"></canvas>
@@ -106,6 +106,23 @@
 <div class="sl"><label>Pitch</label><input id="pitch" type="range" min="0.5" max="1.6" step="0.01"></div>
 <div class="sl"><label>Rasp</label><input id="rasp" type="range" min="0" max="1" step="0.01"></div>
 <div class="sl"><label>Pops</label><input id="burble" type="range" min="0" max="1" step="0.01"></div>
+<div class="sl"><label>Whine</label><input id="whine" type="range" min="0" max="1" step="0.01"></div>
+<div class="sl"><label>Pull-away</label><input id="launch" type="range" min="0" max="1" step="0.01"></div>
+<div class="sl"><label>Bass cut</label><input id="lowcut" type="range" min="40" max="200" step="5"></div>
+<p class="note" style="margin:0 0 6px 78px" id="lowcutTxt"></p>
+
+<div class="lbl">Louder with speed</div>
+<div class="sl"><label>Amount</label><input id="spdVol" type="range" min="0" max="1" step="0.01"></div>
+<div class="sl"><label>Full at</label><input id="spdTop" type="range" min="30" max="130" step="1"></div>
+<p class="note" style="margin:0 0 6px 78px" id="spdTxt"></p>
+
+<div class="lbl">Tune to your car</div>
+<div class="btns" style="margin-top:0">
+  <button id="spkBtn">Speaker check (parked)</button>
+  <button id="calBtn">Calibration drive</button>
+  <button id="clipBtn" class="wide">Record a 15 s sound clip</button>
+</div>
+<div id="calBox" class="note" hidden></div>
 <label class="row note"><input id="startupFx" type="checkbox"> Start-up sound (starter and first rev)</label>
 <div class="sl"><label>Gears</label><select id="shifts"><option value="sport">Sporty: bangs and rev-match blips</option><option value="soft">Soft</option><option value="off">Off</option></select></div>
 <label class="row note"><input id="reverseFx" type="checkbox"> Reverse sound (needs the phone mounted and zeroed)</label>
@@ -150,5 +167,6 @@
 <script src="dash.js"></script>
 <script src="trips.js"></script>
 <script src="codes.js"></script>
+<script src="calib.js"></script>
 </body>
 </html>

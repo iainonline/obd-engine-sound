@@ -29,6 +29,10 @@ const PROFILES = {
   v8flat:  { cyl: 8, ev: even(8),                                 pipes: [160, 330], fb: .5,  bright: 5200, thump: [.3, .35, .25], noise: .07, drive: 2.0, pulse: .0007, rasp: 1.0, pop: 1.2, turbo: 0,   idleJit: .06 },
   flat6:   { cyl: 6, ev: even(6, [1, .85], [0, 9, -4]),           pipes: [110, 190], fb: .6,  bright: 3000, thump: [.45, .35, .18], noise: .08, drive: 1.9, pulse: .0010, rasp: .8,  pop: 1.0, turbo: 0,   idleJit: .20 },
   v10:     { cyl: 10, ev: even(10, [1, .95]),                    pipes: [210, 420], fb: .5,  bright: 7000, thump: [.2, .35, .3],  noise: .06, drive: 2.2, pulse: .0005, rasp: 1.0, pop: 1.3, turbo: 0,   idleJit: .05 },
+  // light-bass voices for small speakers: high exhaust notes, almost no sub-octave thump (sub)
+  hothatch: { cyl: 4, ev: even(4, [1, .94]),                      pipes: [260, 520], fb: .5,  bright: 5200, thump: [.12, .3, .25], noise: .1,  drive: 1.9, pulse: .0006, rasp: 1.0, pop: 1.0, turbo: .6,  idleJit: .08, sub: .1 },
+  bike:     { cyl: 4, ev: even(4),                                pipes: [340, 700], fb: .45, bright: 8000, thump: [.08, .25, .3], noise: .08, drive: 2.0, pulse: .0004, rasp: 1.0, pop: .8,  turbo: 0,   idleJit: .05, sub: .05 },
+  rally:    { cyl: 5, ev: even(5, [1, .9, 1.05]),                 pipes: [220, 450], fb: .55, bright: 6000, thump: [.15, .35, .3], noise: .1,  drive: 2.1, pulse: .0006, rasp: 1.0, pop: 1.2, turbo: 1.2, idleJit: .1,  sub: .15 },
   electric: { ...SYNTH, type: 'electric' },
   spaceship: { ...SYNTH, type: 'spaceship' },
   jet:       { ...SYNTH, type: 'jet' },
@@ -208,7 +212,8 @@ class EngineProcessor extends AudioWorkletProcessor {
       // --- firing-frequency body and sub-bass (tracks RPM exactly) ---
       const ph = TAU * P.cyl * a1 / 720;
       const half = Math.sin(TAU * Math.max(1, P.cyl / 2) * a1 / 720); // one octave down
-      const thump = (Math.sin(ph) * (tw[0] + 0.25) + half * 0.45 + Math.sin(2 * ph + 0.6) * tw[1] * 0.6 + Math.sin(3 * ph + 1.3) * tw[2] * 0.3) * thumpAmp * Math.min(1, rpm / 600);
+      const sub = P.sub ?? 1;
+      const thump = (Math.sin(ph) * (tw[0] + 0.25 * sub) + half * 0.45 * sub + Math.sin(2 * ph + 0.6) * tw[1] * 0.6 + Math.sin(3 * ph + 1.3) * tw[2] * 0.3) * thumpAmp * Math.min(1, rpm / 600);
 
       // --- exhaust gas turbulence and a little intake roar ---
       const nz = Math.random() * 2 - 1;
@@ -265,4 +270,21 @@ class EngineProcessor extends AudioWorkletProcessor {
 }
 
 registerProcessor('engine', EngineProcessor);
+
+// microphone tap for the speaker check and calibration: posts blocks of samples
+if (typeof AudioWorkletProcessor !== 'undefined' && typeof registerProcessor !== 'undefined') {
+  registerProcessor('recorder', class extends AudioWorkletProcessor {
+    constructor() { super(); this.on = false; this.buf = new Float32Array(4096); this.n = 0; this.port.onmessage = (e) => { this.on = !!e.data.on; this.n = 0; }; }
+    process(inputs) {
+      const ch = inputs[0] && inputs[0][0];
+      if (this.on && ch) {
+        for (let i = 0; i < ch.length; i++) {
+          this.buf[this.n++] = ch[i];
+          if (this.n === this.buf.length) { this.port.postMessage(this.buf.slice(0)); this.n = 0; }
+        }
+      }
+      return true;
+    }
+  });
+}
 if (typeof module !== 'undefined') module.exports = { PROFILES, EngineProcessor };

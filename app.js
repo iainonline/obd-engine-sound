@@ -4,10 +4,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 
 const ENGINES = [
-  ['v8real', 'V8 (recorded)'], ['t4real', 'Turbo 4 (recorded)'],
+  ['van', '★ Iain\'s sport van'], ['v8real', 'V8 (recorded)'], ['t4real', 'Turbo 4 (recorded)'],
   ['truck', 'Diesel truck'], ['train', 'Steam train'],
   ['i4', 'Inline-4'], ['turbo4', 'Turbo 4'], ['v6', 'V6'], ['i6', 'Inline-6'],
   ['v8', 'V8 muscle'], ['v8flat', 'V8 supercar'], ['flat6', 'Flat-6'], ['v10', 'Race V10'],
+  ['hothatch', 'Hot hatch (light bass)'], ['rally', 'Rally 5-cyl (light bass)'], ['bike', 'Sports bike (light bass)'],
   ['electric', 'Electric'], ['spaceship', 'Spaceship'], ['jet', 'Jet'],
 ];
 
@@ -20,7 +21,10 @@ const CARS = {
 };
 
 // ---------- settings ----------
-const defaults = { car: 'metris2021', engine: 'v8real', vol: 0.8, pitch: 0.85, rasp: 0.4, burble: 0, bass: 8, reverse: true, bg: false, startup: false, shifts: 'off' };
+// spdVol: how much quieter it is when stopped (0 = same at all speeds); spdTop: km/h where it reaches full volume
+// lowcut: nothing below this many Hz goes to the speakers; launch: pull-away growl; launchLo/Hi: effort for a gentle / hard pull-away
+const defaults = { car: 'metris2021', engine: 'v8real', vol: 0.8, pitch: 0.85, rasp: 0.4, burble: 0, bass: 8, reverse: true, bg: false, startup: false, shifts: 'off',
+  spdVol: 0.45, spdTop: 97, lowcut: 70, launch: 0.6, launchLo: 0.15, launchHi: 0.6, whine: 0.4 };
 const saved = JSON.parse(localStorage.getItem('cfg') || '{}');
 if (!saved.car) delete saved.engine; // settings from before the car option: take the car's sound
 if (!(saved.sound >= 2)) { delete saved.pitch; delete saved.rasp; delete saved.bg; } // new sound model: new defaults
@@ -112,6 +116,7 @@ function reverseSound(kmh, audible) {
 
 // ---------- audio ----------
 const A = { ctx: null, node: null, dest: null, el: $('#sink') };
+const calib = { duck: 1 }; // calib.js mutes the engine briefly through this while it measures
 
 // EQ for weight, a short synthetic "exhaust/cabin" reverb for body, then a limiter
 function masterChain(ctx, src) {
@@ -120,18 +125,44 @@ function masterChain(ctx, src) {
     f.type = type; f.frequency.value = frequency; f.gain.value = gain; if (Q) f.Q.value = Q;
     return f;
   };
-  const hp = eq('highpass', 28, 0), bass = eq('lowshelf', 130, cfg.bass), mid = eq('peaking', 2400, -4, 0.8), top = eq('highshelf', 4500, -8);
-  src.connect(hp).connect(bass).connect(mid).connect(top);
+  // steep (24 dB/octave) low cut so small speakers aren't asked for bass they can't play
+  const hp = eq('highpass', cfg.lowcut, 0, 0.54), hp2 = eq('highpass', cfg.lowcut, 0, 1.31);
+  const bass = eq('lowshelf', 130, cfg.bass), mid = eq('peaking', 2400, -4, 0.8), top = eq('highshelf', 4500, -8);
+  src.connect(hp).connect(hp2).connect(bass).connect(mid).connect(top);
+  // "virtual bass": the cut-off lows are turned into their overtones, which the ear hears as the
+  // missing low note (how phones and laptops fake bass). Only what's above the cut-off reaches the speakers.
+  const vbLow = eq('lowpass', cfg.lowcut * 1.6, 0, 0.7), vbShape = ctx.createWaveShaper(), vbHp = eq('highpass', cfg.lowcut, 0, 0.54), vbHp2 = eq('highpass', cfg.lowcut, 0, 1.31), vbGain = ctx.createGain();
+  vbShape.curve = Float32Array.from({ length: 1025 }, (_, i) => { const v = (i / 512 - 1) * 4; return Math.tanh(v) * 0.9 + 0.25 * Math.abs(Math.tanh(v)); });
+  vbShape.oversample = '2x';
+  src.connect(vbLow).connect(vbShape).connect(vbHp).connect(vbHp2).connect(vbGain).connect(bass);
   const len = Math.floor(ctx.sampleRate * 0.22), ir = ctx.createBuffer(2, len, ctx.sampleRate);
   for (let ch = 0; ch < 2; ch++) {
     const d = ir.getChannelData(ch);
     let lp = 0;
     for (let i = 0; i < len; i++) { lp += 0.12 * (Math.random() * 2 - 1 - lp); d[i] = lp * Math.exp(-i / (len * 0.22)); }
   }
+  // intake / supercharger whine: a pitched tone plus breathy air, all mid-to-treble, no bass
+  const wGain = ctx.createGain(), wBand = eq('bandpass', 2000, 0, 6), wO1 = ctx.createOscillator(), wO2 = ctx.createOscillator(), wO2g = ctx.createGain();
+  wGain.gain.value = 0; wO1.type = 'sine'; wO2.type = 'triangle'; wO2g.gain.value = 0.25;
+  const nb = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate), nd = nb.getChannelData(0);
+  for (let i = 0; i < nd.length; i++) nd[i] = Math.random() * 2 - 1;
+  const air = ctx.createBufferSource(), airG = ctx.createGain();
+  air.buffer = nb; air.loop = true; airG.gain.value = 0.35;
+  wO1.connect(wGain); wO2.connect(wO2g).connect(wGain); air.connect(wBand).connect(airG).connect(wGain);
+  wGain.connect(mid);
+  wO1.start(); wO2.start(); air.start();
+  const whine = (hz, level) => {
+    const t = ctx.currentTime;
+    wO1.frequency.setTargetAtTime(hz, t, 0.05); wO2.frequency.setTargetAtTime(hz * 2.01, t, 0.05);
+    wBand.frequency.setTargetAtTime(hz * 1.5, t, 0.05);
+    wGain.gain.setTargetAtTime(level, t, 0.08);
+  };
   const verb = ctx.createConvolver(), wet = ctx.createGain(), out = ctx.createDynamicsCompressor();
   verb.buffer = ir; wet.gain.value = 0.35;
   out.threshold.value = -10; out.knee.value = 8; out.ratio.value = 8; out.attack.value = 0.005; out.release.value = 0.12;
-  top.connect(out); top.connect(verb).connect(wet).connect(out);
+  // make-up gain: cutting bass removes most of the energy, so lift the rest to keep the loudness
+  const makeup = ctx.createGain();
+  top.connect(makeup); makeup.connect(out); makeup.connect(verb).connect(wet).connect(out);
   // safety limiter: transparent below 0.8, rounds off spikes the compressor misses
   const pre = ctx.createGain(), clip = ctx.createWaveShaper();
   pre.gain.value = 0.5; // the shaper only accepts -1..1, so feed it at half level
@@ -140,7 +171,16 @@ function masterChain(ctx, src) {
     return a <= 0.8 ? v : Math.sign(v) * (0.8 + 0.18 * Math.tanh((a - 0.8) / 0.18));
   });
   out.connect(pre).connect(clip);
-  return { bass, out: clip };
+  const chain = { bass, out: clip, comp: out, whine, setLowcut(hz) {
+    const t = ctx.currentTime;
+    [hp, hp2, vbHp, vbHp2].forEach((f) => f.frequency.setTargetAtTime(hz, t, 0.05));
+    vbLow.frequency.setTargetAtTime(hz * 1.6, t, 0.05);
+    vbGain.gain.setTargetAtTime(clamp((hz - 45) / 110, 0, 1) * 0.55, t, 0.05); // more fake bass the more real bass is cut
+    bass.frequency.setTargetAtTime(Math.max(130, hz * 1.5), t, 0.05); // keep the bass boost above the cut-off
+    makeup.gain.setTargetAtTime(Math.pow(10, clamp((hz - 40) * 0.08, 0, 9) / 20), t, 0.05);
+  } };
+  chain.setLowcut(cfg.lowcut);
+  return chain;
 }
 
 async function initAudio() {
@@ -309,19 +349,35 @@ function audioTick() {
   // gear changes reported by the estimator
   if (running && gear !== null && V.lastGear != null && gear !== V.lastGear && kmh > 8) gearChange(gear > V.lastGear ? 'up' : 'down', now);
   const extra = blip(now);
+  // pull-away: from a standstill, while in 1st or 2nd, the engine works hard and sounds more like a truck
+  if (kmh <= 2) V.fromStop = true;
+  if (kmh > 50 || (gear !== null && gear >= 3)) V.fromStop = false;
+  if (running && gear !== null && V.lastGear != null && gear > V.lastGear && V.launch > 0.2 && cfg.shifts === 'off') A.sampler && A.sampler.dip(gear);
   if (gear !== null) V.lastGear = gear; else if (kmh < 6) V.lastGear = null;
+  const pushing = clamp((eff - cfg.launchLo) / Math.max(0.1, cfg.launchHi - cfg.launchLo), 0, 1);
+  const lowGear = gear === null ? 1 : gear === 1 ? 1 : gear === 2 ? 0.65 : 0;
+  const launchT = running && !rev.on && V.fromStop && kmh < 50 && rpm > 850
+    ? cfg.launch * (0.25 + 0.75 * pushing) * lowGear * (1 - clamp((kmh - 30) / 20, 0, 1)) * (eff > cfg.launchLo * 0.6 ? 1 : 0) : 0;
+  V.launch = (V.launch || 0) + (launchT - (V.launch || 0)) * (launchT > (V.launch || 0) ? 0.25 : 0.06);
+  // louder as you go faster, to stay above road noise
+  V.spdGain = 1 - cfg.spdVol * 0.85 * (1 - clamp(kmh / Math.max(20, cfg.spdTop), 0, 1));
 
   if (A.node) {
     const recorded = !!SAMPLE_SETS[cfg.engine];
+    const audible = !V.muted && !!V.source && rpm > 200;
+    const g = V.spdGain * (1 + 0.3 * V.launch) * (calib.duck ?? 1);
     A.node.port.postMessage({
-      rpm: (rpm + extra) * cfg.pitch, eff: Math.max(tone, extra / 1400), burbleAmt: V.burbleAmt,
-      gain: !recorded && !V.muted && V.source && rpm > 200 ? 1 : 0,
+      rpm: (rpm + extra) * cfg.pitch, eff: Math.max(tone, extra / 1400, Math.min(1, tone + V.launch * 0.35)), burbleAmt: V.burbleAmt,
+      gain: !recorded && audible ? g : 0,
     });
     // the train chuffs with road speed, not engine revs
     const voiceRpm = cfg.engine === 'train' && V.speed !== null ? Math.min(4600, 850 + kmh * 42) : rpm;
     const asRecorded = cfg.engine === 'v8real' || cfg.engine === 't4real';
-    A.sampler.update({ rpm: voiceRpm + extra, eff: Math.max(asRecorded ? eff : tone, extra / 1400), on: recorded && !V.muted && !!V.source && rpm > 200,
-      vol: cfg.vol * (asRecorded ? 1 : cruise) * (rev.on ? 0.5 : 1), pitch: cfg.pitch / 0.85, burble: V.burbleAmt * cfg.burble });
+    A.sampler.update({ rpm: voiceRpm + extra, eff: Math.max(asRecorded ? eff : tone, extra / 1400, Math.min(1, (asRecorded ? eff : tone) + V.launch * 0.3)), on: recorded && audible,
+      vol: cfg.vol * g * (asRecorded ? 1 : cruise) * (rev.on ? 0.5 : 1), pitch: cfg.pitch / 0.85, burble: V.burbleAmt * cfg.burble, launch: V.launch });
+    // intake whine: rises with revs, loudest when pulling away and at low speed
+    const lowSpd = 1 - clamp((kmh - 25) / 40, 0, 1);
+    A.chain.whine(500 + rpm * 0.75, audible && cfg.engine !== 'train' ? cfg.whine * cfg.vol * g * 0.05 * (0.15 + 0.5 * eff * lowSpd + 1.1 * V.launch) : 0);
   }
 }
 
@@ -622,11 +678,24 @@ sel.onchange = () => {
   saveCfg(); markEngine(); selectEngine();
 };
 
-[['vol', 'vol'], ['bass', 'bass'], ['pitch', 'pitch'], ['rasp', 'rasp'], ['burble', 'burble']].forEach(([id, key]) => {
-  const el = $('#' + id);
-  el.value = cfg[key];
-  el.oninput = () => { cfg[key] = parseFloat(el.value); saveCfg(); sendAudioSettings(); };
+function showSliderText() {
+  const sp = (k) => (imperial() ? Math.round(k / 1.609) + ' mph' : Math.round(k) + ' km/h');
+  $('#lowcutTxt').textContent = `Nothing below ${cfg.lowcut} Hz. Raise it if your speakers rattle or distort.`;
+  $('#spdTxt').textContent = cfg.spdVol < 0.02 ? 'Same volume at every speed.'
+    : `${Math.round(100 - cfg.spdVol * 85)}% volume when stopped, full volume at ${sp(cfg.spdTop)}.`;
+}
+function syncSliders() {
+  ['vol', 'bass', 'pitch', 'rasp', 'burble', 'whine', 'launch', 'lowcut', 'spdVol', 'spdTop'].forEach((k) => { $('#' + k).value = cfg[k]; });
+  showSliderText();
+}
+['vol', 'bass', 'pitch', 'rasp', 'burble', 'whine', 'launch', 'lowcut', 'spdVol', 'spdTop'].forEach((key) => {
+  const el = $('#' + key);
+  el.oninput = () => {
+    cfg[key] = parseFloat(el.value); saveCfg(); sendAudioSettings(); showSliderText();
+    if (key === 'lowcut' && A.chain) A.chain.setLowcut(cfg.lowcut);
+  };
 });
+window.addEventListener('load', syncSliders);
 $('#shifts').value = cfg.shifts;
 $('#shifts').onchange = (e) => { cfg.shifts = e.target.value; saveCfg(); };
 ['startup', 'reverse'].forEach((k) => {
