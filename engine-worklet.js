@@ -13,6 +13,9 @@ function even(n, gains, jitterDeg) {
   return a.sort((x, y) => x[0] - y[0]);
 }
 
+// non-piston voices share these unused engine fields
+const SYNTH = { cyl: 4, ev: [], pipes: [100, 200], fb: 0, bright: 3000, thump: [0, 0, 0], noise: 0, drive: 1.1, pulse: .001, rasp: 0, pop: 0, turbo: 0, idleJit: 0 };
+
 const PROFILES = {
   // pipes: exhaust resonance Hz, fb: pipe feedback, bright: max low-pass Hz,
   // thump: weights of firing-frequency harmonics, noise: intake level,
@@ -25,6 +28,10 @@ const PROFILES = {
   v8:      { cyl: 8, ev: even(8, [1, .72, 1.08, .8], [0, 7, -7, 4]), pipes: [88, 150], fb: .62, bright: 2300, thump: [.65, .4, .2],  noise: .06, drive: 2.1, pulse: .0014, rasp: .5,  pop: 2.0, turbo: 0,   idleJit: .28 },
   v8flat:  { cyl: 8, ev: even(8),                                 pipes: [160, 330], fb: .5,  bright: 5200, thump: [.3, .35, .25], noise: .07, drive: 2.0, pulse: .0007, rasp: 1.0, pop: 1.2, turbo: 0,   idleJit: .06 },
   flat6:   { cyl: 6, ev: even(6, [1, .85], [0, 9, -4]),           pipes: [110, 190], fb: .6,  bright: 3000, thump: [.45, .35, .18], noise: .08, drive: 1.9, pulse: .0010, rasp: .8,  pop: 1.0, turbo: 0,   idleJit: .20 },
+  v10:     { cyl: 10, ev: even(10, [1, .95]),                    pipes: [210, 420], fb: .5,  bright: 7000, thump: [.2, .35, .3],  noise: .06, drive: 2.2, pulse: .0005, rasp: 1.0, pop: 1.3, turbo: 0,   idleJit: .05 },
+  electric: { ...SYNTH, type: 'electric' },
+  spaceship: { ...SYNTH, type: 'spaceship' },
+  jet:       { ...SYNTH, type: 'jet' },
 };
 
 class EngineProcessor extends AudioWorkletProcessor {
@@ -52,6 +59,9 @@ class EngineProcessor extends AudioWorkletProcessor {
     this.popEnv = 0; this.popPh = 0;
     this.tPhase = 0; this.boost = 0;
     this.blow = 0;
+    this.startT = -1;                    // samples into the start-up sequence
+    this.shiftT = -1; this.shiftPh = 0;  // gear-change thump
+    this.o1 = 0; this.o2 = 0; this.o3 = 0; this.lfo = 0; this.f1 = 0; this.f2 = 0;
     this.apply = (m) => {
       if (m.profile && PROFILES[m.profile]) { this.p = PROFILES[m.profile]; this.b1.fill(0); this.b2.fill(0); }
       if (m.rpm !== undefined) this.tRpm = m.rpm;
@@ -62,6 +72,8 @@ class EngineProcessor extends AudioWorkletProcessor {
       if (m.burble !== undefined) this.burble = m.burble;
       if (m.burbleAmt !== undefined) this.burbleAmt = m.burbleAmt;
       if (m.blow) this.blow = 1;
+      if (m.start) this.startT = 0;
+      if (m.shift) { this.shiftT = 0; this.shiftPh = 0; }
     };
     this.port.onmessage = (e) => this.apply(e.data);
     const init = opts && opts.processorOptions;
@@ -80,6 +92,32 @@ class EngineProcessor extends AudioWorkletProcessor {
     s.t = 0;
   }
 
+  // electric motor, spaceship and jet: pitch follows RPM, level follows throttle
+  synthVoice(type, rpm, load) {
+    const sr = this.sr, on = Math.min(1, rpm / 500);
+    const nz = Math.random() * 2 - 1;
+    const step = (ph, hz) => (ph + hz / sr) % 1;
+    this.lfo = step(this.lfo, type === 'spaceship' ? 0.7 + rpm / 1500 : 5);
+    let s = 0;
+    if (type === 'electric') {
+      const f = 70 + rpm * 0.17;
+      this.o1 = step(this.o1, f); this.o2 = step(this.o2, f * 2.76); this.o3 = step(this.o3, f * 7.02);
+      s = Math.sin(TAU * this.o1) * 0.3 + Math.sin(TAU * this.o2) * (0.08 + 0.2 * load) + Math.sin(TAU * this.o3) * 0.09 * load;
+    } else if (type === 'spaceship') {
+      const f = 36 + rpm * 0.028;
+      this.o1 = step(this.o1, f); this.o2 = step(this.o2, f * 1.012); this.o3 = step(this.o3, f * 6 + Math.sin(TAU * this.lfo) * (20 + 60 * load));
+      const saws = (this.o1 - 0.5) + (this.o2 - 0.5);
+      this.f1 += (1 - Math.exp(-TAU * (250 + 2600 * load) / sr)) * (saws - this.f1);
+      s = this.f1 * 0.8 + Math.sin(TAU * this.o3) * (0.06 + 0.16 * load) * (0.6 + 0.4 * Math.sin(TAU * this.lfo));
+    } else {
+      this.o1 = step(this.o1, 700 + rpm * 0.55); this.o2 = step(this.o2, (700 + rpm * 0.55) * 1.503);
+      this.f1 += (1 - Math.exp(-TAU * (180 + rpm * 0.25 + 1800 * load) / sr)) * (nz - this.f1);
+      this.f2 += (1 - Math.exp(-TAU * (180 + rpm * 0.25 + 1800 * load) / sr)) * (this.f1 - this.f2);
+      s = this.f2 * (0.8 + 1.8 * load) + Math.sin(TAU * this.o1) * 0.09 + Math.sin(TAU * this.o2) * 0.04;
+    }
+    return s * on * (0.55 + 0.45 * load);
+  }
+
   process(inputs, outputs) {
     const out = outputs[0];
     const n = out[0].length;
@@ -87,7 +125,15 @@ class EngineProcessor extends AudioWorkletProcessor {
 
     this.rpm += (this.tRpm - this.rpm) * (1 - Math.exp(-n / (sr * 0.07)));
     this.eff += (this.tEff - this.eff) * (1 - Math.exp(-n / (sr * 0.06)));
-    const rpm = this.rpm, load = Math.min(1, Math.max(0, this.eff));
+    let rpm = this.rpm, load = Math.min(1, Math.max(0, this.eff));
+    // start-up: starter cranks, the engine catches and flares, then settles
+    let crank = false;
+    if (this.startT >= 0) {
+      const t = this.startT / sr, c = P.type ? 0 : 0.7;
+      if (t < c) crank = true;
+      else { const k = Math.exp(-(t - c) / 0.45) * Math.min(1, (t - c) / 0.12); rpm += 2000 * k; load = Math.max(load, 0.8 * k); }
+      this.startT = t > c + 2.5 ? -1 : this.startT + n;
+    }
     const rpmN = Math.min(1.4, rpm / 6500);
     const dps = rpm * 6 / sr; // crank degrees per sample
 
@@ -112,6 +158,9 @@ class EngineProcessor extends AudioWorkletProcessor {
     for (let i = 0; i < n; i++) {
       this.gain += (this.tGain - this.gain) * 0.0008;
 
+      let s;
+      if (P.type) s = this.synthVoice(P.type, rpm, load);
+      else {
       // --- crank & combustion ---
       const a0 = this.angle;
       let a1 = a0 + dps, wrapped = false;
@@ -161,7 +210,7 @@ class EngineProcessor extends AudioWorkletProcessor {
       // --- intake noise ---
       const nz = Math.random() * 2 - 1;
       this.n1 += 0.18 * (nz - this.n1);
-      let s = body + thump * 0.55 + this.n1 * P.noise * (0.25 + load) * Math.min(1.2, rpmN) * 3.2;
+      s = body + thump * 0.55 + this.n1 * P.noise * (0.25 + load) * Math.min(1.2, rpmN) * 3.2;
 
       // --- turbo whistle & blow-off ---
       if (turboOn) {
@@ -181,6 +230,22 @@ class EngineProcessor extends AudioWorkletProcessor {
         this.popPh += TAU * 95 / sr;
         s += (this.n1 * 1.8 + Math.sin(this.popPh) * 0.9) * this.popEnv * 0.55;
         this.popEnv *= popDecay;
+      }
+
+      }
+
+      // --- starter motor ---
+      if (crank) {
+        const t = (this.startT - n + i) / sr;
+        const chug = 0.55 + 0.45 * Math.sin(TAU * 8.5 * t);
+        s = s * 0.12 + (Math.sin(TAU * 190 * t) > 0 ? 0.16 : -0.16) * chug + this.n1 * 0.5 * chug;
+      }
+      // --- gear-change thump ---
+      if (this.shiftT >= 0) {
+        const t = this.shiftT / sr;
+        this.shiftPh += TAU * (85 - 120 * t) / sr;
+        s = s * (t < 0.07 ? 0.25 : 1) + Math.sin(this.shiftPh) * Math.exp(-t / 0.07) * 1.1;
+        this.shiftT = t > 0.3 ? -1 : this.shiftT + 1;
       }
 
       // --- DC block, soft clip, level ---

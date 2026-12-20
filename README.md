@@ -6,3 +6,5 @@ Needs Chrome on Android and HTTPS (Web Bluetooth). Host this folder anywhere sta
 (GitHub Pages, Netlify Drop, Cloudflare Pages), open the URL in Chrome, then menu > Install app.
 
 Local test: `python3 -m http.server 8765` then open http://localhost:8765 (Demo mode works on any browser).
+
+Also: dashboard with G-meter, GPS trip recorder (stored on the phone), read-only check-engine codes, and extra sounds.

@@ -5,7 +5,8 @@ const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 
 const ENGINES = [
   ['i4', 'Inline-4'], ['turbo4', 'Turbo 4'], ['v6', 'V6'], ['i6', 'Inline-6'],
-  ['v8', 'V8 muscle'], ['v8flat', 'V8 supercar'], ['flat6', 'Flat-6'],
+  ['v8', 'V8 muscle'], ['v8flat', 'V8 supercar'], ['flat6', 'Flat-6'], ['v10', 'Race V10'],
+  ['electric', 'Electric'], ['spaceship', 'Spaceship'], ['jet', 'Jet'],
 ];
 
 // Redlines are approximate; they only set the gauge and the demo shift points.
@@ -15,7 +16,7 @@ const CARS = {
 };
 
 // ---------- settings ----------
-const defaults = { car: 'metris2021', engine: 'turbo4', vol: 0.8, pitch: 1, rasp: 0.5, burble: 0.6, bg: true };
+const defaults = { car: 'metris2021', engine: 'turbo4', vol: 0.8, pitch: 1, rasp: 0.5, burble: 0.6, bg: true, startup: true, shift: true };
 const saved = JSON.parse(localStorage.getItem('cfg') || '{}');
 if (!saved.car) delete saved.engine; // settings from before the car option: take the car's sound
 const cfg = Object.assign({}, defaults, saved);
@@ -137,6 +138,21 @@ function audioTick() {
   const overrun = eff < 0.12 && rpm > 1500 && sinceHard < 4 && V.rpmVel < 200;
   V.burbleAmt += ((overrun ? 1 : 0) - V.burbleAmt) * (overrun ? 0.15 : 0.08);
 
+  // start-up sound after real silence only, so stop/start at lights doesn't replay it
+  const running = !!V.source && rpm > 300;
+  if (running) {
+    if (cfg.startup && now - (V.ranAt ?? -1e9) > 45000) A.node && A.node.port.postMessage({ start: true });
+    V.ranAt = now;
+  }
+  // gear change: revs fall sharply while driving under power
+  V.rpmHist = (V.rpmHist || []).filter((h) => now - h[0] < 450);
+  V.rpmHist.push([now, rpm]);
+  if (cfg.shift && running && V.speed > 8 && peak > 0.2 && now - (V.shiftAt || 0) > 1200 &&
+      Math.max(...V.rpmHist.map((h) => h[1])) - rpm > 500) {
+    V.shiftAt = now; V.rpmHist = [];
+    A.node && A.node.port.postMessage({ shift: true });
+  }
+
   if (A.node) {
     A.node.port.postMessage({
       rpm: rpm * cfg.pitch, eff, burbleAmt: V.burbleAmt,
@@ -157,7 +173,7 @@ const short = (u) => u.replace(/^0000(\w{4})-0000-1000-8000-00805f9b34fb$/, '$1'
 class Obd {
   constructor() {
     this.dec = new TextDecoder(); this.enc = new TextEncoder();
-    this.buf = ''; this.pending = null; this.alive = false; this.cw = null; this.noResp = false;
+    this.buf = ''; this.pending = null; this.q = Promise.resolve(); this.alive = false; this.cw = null; this.noResp = false;
   }
   async connect(device) {
     this.dev = device;
@@ -221,7 +237,13 @@ class Obd {
       else await this.cw.writeValue(chunk);
     }
   }
+  // one command at a time: polling and code reading share the link
   send(cmd, timeout = 2500) {
+    const p = this.q.then(() => this.sendNow(cmd, timeout));
+    this.q = p.catch(() => {});
+    return p;
+  }
+  sendNow(cmd, timeout) {
     return new Promise((res, rej) => {
       if (this.pending) return rej(new Error('busy'));
       const t = setTimeout(() => { this.pending = null; rej(new Error('timeout ' + cmd)); }, timeout);
@@ -347,10 +369,16 @@ async function pollLoop(my) {
   }
 }
 
+// forget the last readings so they can't leak into the next session
+function resetReadings() {
+  Object.assign(V, { rpm: 0, rpmVel: 0, rpmAt: 0, speed: null, thr: null, load: null, coolant: null,
+    map: null, baro: null, intake: null, fuel: null, volts: null, speedG: 0, thrMin: 100, thrMax: 0 });
+}
+
 function disconnectAll() {
   session++;
   if (obd) obd.disconnect();
-  V.source = null; stopDemo();
+  V.source = null; stopDemo(); resetReadings();
   setStatus('Not connected', '');
 }
 
@@ -361,6 +389,7 @@ const ACCEL = [0, 24, 17, 12.5, 9.5, 7.5, 6];
 
 function startDemo() {
   if (obd) { session++; obd.disconnect(); }
+  resetReadings();
   demo.on = true; demo.speed = 0; demo.gear = 1; demo.rpm = 900; V.source = 'demo';
   V.thr = 0; V.load = 25; V.coolant = 88; V.intake = 31; V.fuel = 62; V.volts = 14.1; V.baro = 101; V.thrMin = 0; V.thrMax = 100;
   $('#demoBox').hidden = false;
@@ -432,6 +461,11 @@ sel.onchange = () => {
   const el = $('#' + id);
   el.value = cfg[key];
   el.oninput = () => { cfg[key] = parseFloat(el.value); saveCfg(); sendAudioSettings(); };
+});
+['startup', 'shift'].forEach((k) => {
+  const el = $('#' + k + 'Fx');
+  el.checked = cfg[k];
+  el.onchange = () => { cfg[k] = el.checked; saveCfg(); };
 });
 $('#bg').checked = cfg.bg;
 $('#bg').onchange = (e) => { cfg.bg = e.target.checked; saveCfg(); routeAudio(); };

@@ -43,6 +43,20 @@
   #dashCv { flex:1; min-height:0; height:auto; }
   .dbar { display:flex; gap:8px; justify-content:center; padding:6px; }
   .dbar button { padding:6px 16px; font-size:13px; }
+  .panel { position:fixed; inset:0; z-index:9; background:var(--bg); overflow:auto; padding:env(safe-area-inset-top) 14px 40px; }
+  .panel[hidden], [hidden] { display:none !important; }
+  .phead { display:flex; justify-content:space-between; align-items:center; margin:10px 0; max-width:520px; }
+  .panel > * { max-width:520px; margin-inline:auto; }
+  .panel > button.primary { display:block; width:100%; }
+  #route { height:260px; background:var(--card); border-radius:12px; margin-bottom:6px; }
+  #tripStats { grid-template-columns:repeat(2,1fr); margin-top:10px; }
+  .item { display:block; width:100%; text-align:left; margin-top:6px; font-size:13px; }
+  .item.on { border-color:var(--acc); }
+  .lamp { padding:12px; border-radius:10px; background:var(--card); border:1px solid var(--line); }
+  .lamp.lit { border-color:var(--acc); color:var(--acc); }
+  .code { display:block; padding:10px 12px; margin-bottom:6px; border-radius:10px; background:var(--card); border:1px solid var(--line); color:var(--txt); text-decoration:none; }
+  .code span { display:block; color:var(--dim); font-size:13px; }
+  .note a { color:var(--dim); }
   .note { color:var(--dim); font-size:12px; margin-top:16px; }
 </style>
 </head>
@@ -62,6 +76,8 @@
 <div class="btns">
   <button id="connect" class="primary wide">Connect OBD reader</button>
   <button id="dashBtn" class="wide">Open dashboard</button>
+  <button id="tripBtn">Trips</button>
+  <button id="codeBtn">Check engine</button>
   <button id="demo">Demo (no car)</button>
   <button id="stop">Disconnect</button>
   <button id="mute" class="wide">Mute</button>
@@ -85,6 +101,8 @@
 <div class="sl"><label>Pitch</label><input id="pitch" type="range" min="0.5" max="1.6" step="0.01"></div>
 <div class="sl"><label>Rasp</label><input id="rasp" type="range" min="0" max="1" step="0.01"></div>
 <div class="sl"><label>Burble</label><input id="burble" type="range" min="0" max="1" step="0.01"></div>
+<label class="row note"><input id="startupFx" type="checkbox"> Start-up sound (starter and first rev)</label>
+<label class="row note"><input id="shiftFx" type="checkbox"> Gear-change thump</label>
 <label class="row" style="margin-top:8px;color:var(--dim);font-size:13px"><input id="bg" type="checkbox"> Keep playing with screen off (adds a little latency)</label>
 
 <button id="logBtn" style="margin-top:14px">Reader log</button>
@@ -96,8 +114,31 @@
   <div class="dbar"><button id="dashClose">Close</button><button id="dashZero">Zero G</button><button id="dashUnits">Units</button></div>
 </div>
 
+<section id="trips" class="panel" hidden>
+  <div class="phead"><h1>Trips</h1><button id="tripClose">Close</button></div>
+  <button id="tripRec" class="primary">● Start trip</button>
+  <p class="note" id="tripMsg"></p>
+  <div id="tripView" hidden>
+    <canvas id="route"></canvas>
+    <p class="note" id="osm" hidden>Map © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors</p>
+    <label class="row note"><input id="streetMap" type="checkbox"> Street map (downloads map tiles around your route from OpenStreetMap)</label>
+    <div class="tiles" id="tripStats"></div>
+    <div class="btns"><button id="tripExport">Export GPX</button><button id="tripDelete">Delete trip</button></div>
+  </div>
+  <div id="tripList"></div>
+  <p class="note">Trips are saved on this phone only. Keep the app open and the screen on while recording.</p>
+</section>
+
+<section id="codes" class="panel" hidden>
+  <div class="phead"><h1>Check engine</h1><button id="codeClose">Close</button></div>
+  <button id="codeScan" class="primary">Read codes</button>
+  <div id="codeList"></div>
+</section>
+
 <audio id="sink" playsinline></audio>
 <script src="app.js"></script>
 <script src="dash.js"></script>
+<script src="trips.js"></script>
+<script src="codes.js"></script>
 </body>
 </html>

@@ -143,6 +143,7 @@ let lastSpd = null, lastSpdAt = 0;
 setInterval(() => {
   const now = performance.now();
   if (lastSpd !== null && V.speed !== null) V.speedG = (V.speedG || 0) * 0.6 + 0.4 * ((V.speed - lastSpd) / 3.6 / ((now - lastSpdAt) / 1000) / 9.81);
+  if (V.speed === null) V.speedG = 0;
   lastSpd = V.speed; lastSpdAt = now;
 }, 500);
 
