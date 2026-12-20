@@ -20,12 +20,13 @@ const CARS = {
 };
 
 // ---------- settings ----------
-const defaults = { car: 'metris2021', engine: 'v8real', vol: 0.8, pitch: 0.85, rasp: 0.4, burble: 0.6, bass: 8, reverse: true, bg: false, startup: true, shifts: 'sport' };
+const defaults = { car: 'metris2021', engine: 'v8real', vol: 0.8, pitch: 0.85, rasp: 0.4, burble: 0.6, bass: 8, reverse: true, bg: false, startup: false, shifts: 'sport' };
 const saved = JSON.parse(localStorage.getItem('cfg') || '{}');
 if (!saved.car) delete saved.engine; // settings from before the car option: take the car's sound
 if (!(saved.sound >= 2)) { delete saved.pitch; delete saved.rasp; delete saved.bg; } // new sound model: new defaults
 if (saved.sound !== 3) delete saved.engine; // switch to the recorded sounds once
-const cfg = Object.assign({}, defaults, saved, { sound: 3 });
+if (!saved.quiet) delete saved.startup; // start-up sound is now off unless you turn it on
+const cfg = Object.assign({}, defaults, saved, { sound: 3, quiet: 1 });
 const car = () => CARS[cfg.car] || CARS.other;
 const saveCfg = () => localStorage.setItem('cfg', JSON.stringify(cfg));
 
@@ -226,8 +227,6 @@ function blip(now) {
 // 25 Hz: turn vehicle data into synth parameters
 function audioTick() {
   showLink();
-  const noHorn = !(A.sampler && A.sampler.has('horn'));
-  $('#horn').hidden = noHorn; $('#dashHorn').hidden = noHorn;
   // air brakes hiss when the truck comes to a stop
   if (V.source && !V.muted && wasMoving && V.speed === 0) A.sampler && A.sampler.play('brake');
   if (V.speed > 8) wasMoving = true; else if (V.speed === 0 || V.speed === null) wasMoving = false;
@@ -267,9 +266,16 @@ function audioTick() {
     V.liftArmed = false;
   }
   if (eff > 0.3) V.liftArmed = true;
+  if (V.popArmed && peak > 0.22 && eff < 0.12 && rpm > 1200 && A.sampler && !V.muted && SAMPLE_SETS[cfg.engine]) {
+    A.sampler.crackle(cfg.burble * clamp(peak * 1.4, 0.35, 1));
+    V.popArmed = false;
+  }
+  if (eff > 0.2) V.popArmed = true;
   const sinceHard = (now - V.lastHard) / 1000;
-  const overrun = eff < 0.12 && rpm > 1500 && sinceHard < 4 && V.rpmVel < 200;
-  V.burbleAmt += ((overrun ? 1 : 0) - V.burbleAmt) * (overrun ? 0.15 : 0.08);
+  const coasting = eff < 0.15 && rpm > 1200 && (V.speed ?? 20) > 8;
+  const idling = rpm > 400 && rpm <= 1200 && eff < 0.15;
+  const target = coasting ? (sinceHard < 5 ? 1 : 0.5) : idling ? 0.06 : 0;
+  V.burbleAmt += (target - V.burbleAmt) * (target > V.burbleAmt ? 0.15 : 0.08);
 
   // start-up sound after real silence only, so stop/start at lights doesn't replay it
   const running = !!V.source && rpm > 300;
@@ -629,7 +635,12 @@ $('#shifts').onchange = (e) => { cfg.shifts = e.target.value; saveCfg(); };
 $('#bg').checked = cfg.bg;
 $('#bg').onchange = (e) => { cfg.bg = e.target.checked; saveCfg(); routeAudio(); };
 
-$('#horn').onclick = $('#dashHorn').onclick = () => { if (A.ctx && !V.muted) { A.ctx.resume(); A.sampler.play('horn'); } };
+$('#horn').onclick = $('#dashHorn').onclick = async () => {
+  if (V.muted) return;
+  await initAudio();
+  await A.sampler.loaded;
+  A.sampler.play('horn');
+};
 $('#connect').onclick = connectObd;
 $('#demo').onclick = async () => { await initAudio(); startDemo(); keepAwake(); };
 $('#stop').onclick = disconnectAll;

@@ -32,6 +32,24 @@ function makeLoop(ctx, buf, from, to, fade = 0.3) {
   return out;
 }
 
+// sharp individual bangs: short slices of an exhaust recording plus a low thump
+function makeBangs(ctx, buf, count = 10) {
+  const sr = buf.sampleRate, src = buf.getChannelData(0), out = [];
+  let top = 0;
+  for (const v of src) top = Math.max(top, Math.abs(v));
+  for (let k = 0; k < count; k++) {
+    const len = Math.floor(sr * (0.09 + 0.16 * Math.random())), b = ctx.createBuffer(1, len, sr), d = b.getChannelData(0);
+    const from = Math.floor(Math.random() * Math.max(1, Math.min(src.length, sr * 5) - len));
+    const hz = 55 + Math.random() * 60, tau = len * (0.12 + 0.12 * Math.random());
+    for (let i = 0; i < len; i++) {
+      const env = Math.min(1, i / (sr * 0.001)) * Math.exp(-i / tau);
+      d[i] = (src[from + i] / (top || 1) * 1.5 + Math.sin(2 * Math.PI * hz * i / sr) * 0.7) * env * 0.7;
+    }
+    out.push(b);
+  }
+  return out;
+}
+
 function createSampler(ctx, dest) {
   const tone = ctx.createBiquadFilter(), level = ctx.createGain(), duck = ctx.createGain();
   tone.type = 'lowpass'; level.gain.value = 0;
@@ -54,11 +72,35 @@ function createSampler(ctx, dest) {
   };
   const stopAll = () => { [...(layers || []), pops].forEach((l) => l && l.src.stop()); layers = pops = null; };
 
+  // used by every voice, including the built-in synth ones
+  let bangs = [], carHorn = null;
+  const ready = Promise.all([
+    load('bang').then((b) => { bangs = makeBangs(ctx, b); }),
+    load('carhorn').then((b) => { carHorn = b; }),
+  ]).catch(() => {});
+
+  function pop(when, gain) {
+    if (!bangs.length) return;
+    const src = ctx.createBufferSource(), g = ctx.createGain();
+    src.buffer = bangs[Math.floor(Math.random() * bangs.length)];
+    src.playbackRate.value = 0.8 + Math.random() * 0.45;
+    g.gain.value = gain * volume;
+    src.connect(g).connect(dest); src.start(when);
+  }
+  // a burst of bangs, loudest first: used when you lift off the throttle
+  function crackle(strength, t = ctx.currentTime) {
+    if (!set || !set.pops || strength <= 0) return;
+    let when = t + 0.08;
+    const n = 3 + Math.round(strength * 5);
+    for (let i = 0; i < n; i++) { pop(when, (1.3 - i / n) * strength); when += 0.05 + Math.random() * 0.13; }
+  }
+
   async function select(key) {
     if (key === current) return;
     current = key; stopAll(); shots = {};
     set = SAMPLE_SETS[key];
-    if (!set) return;
+    await ready;
+    if (!set || current !== key) return;
     const want = set;
     try {
       const loops = await Promise.all([want.idle, want.mid, want.high].map((l) => load(l[0])));
@@ -98,7 +140,11 @@ function createSampler(ctx, dest) {
       l.src.playbackRate.setTargetAtTime(Math.min(1.8, Math.max(0.6, rpm / l.rpm)) * pitch, t, 0.06);
     });
     tone.frequency.setTargetAtTime(set.open ? 16000 : Math.min(16000, 1400 + 9000 * Math.pow(eff, 0.8) + rpm * 0.6), t, 0.08);
-    if (pops) pops.gain.gain.setTargetAtTime(burble * 0.55, t, 0.07);
+    if (pops) pops.gain.gain.setTargetAtTime(burble * 0.5, t, 0.07);
+    // gurgle: random small pops while coasting, a bigger one now and then (called every 40 ms)
+    if (running && set.pops && burble > 0 && Math.random() < burble * 0.45) {
+      pop(t + Math.random() * 0.04, Math.random() < 0.12 ? 0.9 : 0.2 + 0.35 * Math.random());
+    }
   }
 
   // car voices: starter crank twice, then the engine catches. Others play their own clip.
@@ -115,6 +161,10 @@ function createSampler(ctx, dest) {
 
   // horn / air brake go straight to the output so they work even with the engine silent
   function play(kind, t = ctx.currentTime) {
+    if (kind === 'horn' && !shots.horn) { // car voices: beep beep
+      if (carHorn) [0, 0.75].forEach((d) => shot(carHorn, 0.1, 0.62, t + d, volume * 0.7, dest));
+      return;
+    }
     if (shots[kind]) shot(shots[kind], set[kind][1], set[kind][2], t, volume * (kind === 'horn' ? 0.7 : 0.6), dest);
   }
 
@@ -126,11 +176,10 @@ function createSampler(ctx, dest) {
       duck.gain.setTargetAtTime(1, t + 0.1, 0.04);
     }
     if (current === 'truck') return play('brake', t + 0.05);
-    if (!sporty || !shots.pops) return;
-    const bang = (when, gain, dur) => shot(shots.pops, 4.8 + Math.random() * 3.5, dur, t + when, gain * volume, dest);
-    if (dir === 'up') bang(0.09, 1.1, 0.22);
-    else { bang(0.16, 0.6, 0.16); bang(0.34, 0.45, 0.2); }
+    if (!sporty || !set.pops) return;
+    if (dir === 'up') { pop(t + 0.09, 1.4); pop(t + 0.15, 0.7); }
+    else { pop(t + 0.16, 0.8); pop(t + 0.27, 0.6); pop(t + 0.4, 0.45); }
   }
 
-  return { select, update, start, shift, play, has: (kind) => !!shots[kind], ready: () => !!layers };
+  return { select, update, start, shift, play, crackle, loaded: ready, has: (kind) => !!shots[kind], ready: () => !!layers };
 }
