@@ -1,0 +1,199 @@
+// Real-time engine synthesizer (AudioWorklet).
+// Model: crank angle drives per-cylinder combustion pulses -> exhaust pipe
+// resonances (feedback combs) -> throttle-dependent low-pass -> intake noise,
+// turbo whistle, blow-off and overrun pops -> soft clip.
+const TAU = Math.PI * 2;
+
+function even(n, gains, jitterDeg) {
+  const a = [];
+  for (let i = 0; i < n; i++) {
+    const j = jitterDeg ? jitterDeg[i % jitterDeg.length] : 0;
+    a.push([(i * 720 / n + j + 720) % 720, gains ? gains[i % gains.length] : 1]);
+  }
+  return a.sort((x, y) => x[0] - y[0]);
+}
+
+const PROFILES = {
+  // pipes: exhaust resonance Hz, fb: pipe feedback, bright: max low-pass Hz,
+  // thump: weights of firing-frequency harmonics, noise: intake level,
+  // drive: saturation, pulse: pulse width (s), rasp: attack emphasis,
+  // pop: overrun pop multiplier, turbo: whistle level, idleJit: idle lumpiness
+  i4:      { cyl: 4, ev: even(4, [1, .93]),                       pipes: [150, 262], fb: .55, bright: 3000, thump: [.45, .35, .12], noise: .07, drive: 1.5, pulse: .0011, rasp: .6,  pop: .5, turbo: 0,   idleJit: .10 },
+  turbo4:  { cyl: 4, ev: even(4, [1, .95]),                       pipes: [170, 310], fb: .5,  bright: 3400, thump: [.35, .3, .1],  noise: .09, drive: 1.8, pulse: .0009, rasp: .8,  pop: 1.6, turbo: 1.0, idleJit: .10 },
+  v6:      { cyl: 6, ev: even(6, [1, .9, .96], [0, 4, -3]),       pipes: [130, 240], fb: .55, bright: 3200, thump: [.4, .4, .18],  noise: .06, drive: 1.5, pulse: .001,  rasp: .6,  pop: .8, turbo: 0,   idleJit: .12 },
+  i6:      { cyl: 6, ev: even(6),                                 pipes: [120, 215], fb: .5,  bright: 3800, thump: [.3, .45, .22], noise: .05, drive: 1.3, pulse: .001,  rasp: .45, pop: .5, turbo: 0,   idleJit: .05 },
+  v8:      { cyl: 8, ev: even(8, [1, .72, 1.08, .8], [0, 7, -7, 4]), pipes: [88, 150], fb: .62, bright: 2300, thump: [.65, .4, .2],  noise: .06, drive: 2.1, pulse: .0014, rasp: .5,  pop: 2.0, turbo: 0,   idleJit: .28 },
+  v8flat:  { cyl: 8, ev: even(8),                                 pipes: [160, 330], fb: .5,  bright: 5200, thump: [.3, .35, .25], noise: .07, drive: 2.0, pulse: .0007, rasp: 1.0, pop: 1.2, turbo: 0,   idleJit: .06 },
+  flat6:   { cyl: 6, ev: even(6, [1, .85], [0, 9, -4]),           pipes: [110, 190], fb: .6,  bright: 3000, thump: [.45, .35, .18], noise: .08, drive: 1.9, pulse: .0010, rasp: .8,  pop: 1.0, turbo: 0,   idleJit: .20 },
+};
+
+class EngineProcessor extends AudioWorkletProcessor {
+  constructor(opts) {
+    super();
+    this.sr = sampleRate;
+    this.p = PROFILES.i4;
+    this.rpm = 0; this.tRpm = 0;
+    this.eff = 0; this.tEff = 0;
+    this.gain = 0; this.tGain = 0;
+    this.vol = 0.8;
+    this.rasp = 0.5;     // 0..1 saturation / rasp
+    this.burble = 0.5;   // 0..1 overrun pops
+    this.burbleAmt = 0;  // 0..1 live: overrun state from the app
+    this.angle = 0;
+    this.pulses = [];
+    for (let i = 0; i < 8; i++) this.pulses.push({ t: -1, amp: 0, w: 1 });
+    this.exPrev = 0;
+    this.L = 2048; this.mask = 2047;
+    this.b1 = new Float32Array(this.L); this.b2 = new Float32Array(this.L);
+    this.w = 0; this.lp1 = 0; this.lp2 = 0;
+    this.l1 = 0; this.l2 = 0;
+    this.n1 = 0;
+    this.dcIn = 0; this.dcOut = 0;
+    this.popEnv = 0; this.popPh = 0;
+    this.tPhase = 0; this.boost = 0;
+    this.blow = 0;
+    this.apply = (m) => {
+      if (m.profile && PROFILES[m.profile]) { this.p = PROFILES[m.profile]; this.b1.fill(0); this.b2.fill(0); }
+      if (m.rpm !== undefined) this.tRpm = m.rpm;
+      if (m.eff !== undefined) this.tEff = m.eff;
+      if (m.gain !== undefined) this.tGain = m.gain;
+      if (m.vol !== undefined) this.vol = m.vol;
+      if (m.rasp !== undefined) this.rasp = m.rasp;
+      if (m.burble !== undefined) this.burble = m.burble;
+      if (m.burbleAmt !== undefined) this.burbleAmt = m.burbleAmt;
+      if (m.blow) this.blow = 1;
+    };
+    this.port.onmessage = (e) => this.apply(e.data);
+    const init = opts && opts.processorOptions;
+    if (init) { this.apply(init); if (init.rpm !== undefined) { this.rpm = init.rpm; this.eff = init.eff || 0; this.gain = init.gain || 0; } }
+  }
+
+  fire(g, load, rpm) {
+    const P = this.p;
+    let s = null;
+    for (const q of this.pulses) if (q.t < 0) { s = q; break; }
+    if (!s) s = this.pulses[0];
+    const jit = P.idleJit * Math.max(0, 1 - rpm / 2600) + 0.04;
+    const j = 1 + (Math.random() * 2 - 1) * jit;
+    s.amp = g * (0.22 + 0.78 * load) * j;
+    s.w = Math.max(8, P.pulse * this.sr * (1.7 - 0.7 * load));
+    s.t = 0;
+  }
+
+  process(inputs, outputs) {
+    const out = outputs[0];
+    const n = out[0].length;
+    const sr = this.sr, P = this.p;
+
+    this.rpm += (this.tRpm - this.rpm) * (1 - Math.exp(-n / (sr * 0.07)));
+    this.eff += (this.tEff - this.eff) * (1 - Math.exp(-n / (sr * 0.06)));
+    const rpm = this.rpm, load = Math.min(1, Math.max(0, this.eff));
+    const rpmN = Math.min(1.4, rpm / 6500);
+    const dps = rpm * 6 / sr; // crank degrees per sample
+
+    const fc = P.bright * (0.2 + 0.85 * Math.pow(load, 0.8)) * (0.65 + 0.5 * Math.min(1, rpmN));
+    const a = 1 - Math.exp(-TAU * Math.min(fc, sr * 0.45) / sr);
+    const D1 = Math.min(this.L - 2, Math.round(sr / P.pipes[0]));
+    const D2 = Math.min(this.L - 2, Math.round(sr / P.pipes[1]));
+    const fb = P.fb;
+    const drive = P.drive * (0.55 + 0.9 * this.rasp);
+    const raspK = P.rasp * (0.3 + 1.4 * this.rasp);
+    const fireHz = rpm / 60 * P.cyl / 2;
+    const phInc = TAU * fireHz / sr;
+    const tw = P.thump;
+    const thumpAmp = 0.35 + 0.5 * load;
+    const popRate = this.burbleAmt * this.burble * P.pop * 28 * Math.min(1, rpmN * 1.2);
+    const popP = popRate / sr;
+    const popDecay = Math.exp(-1 / (0.010 * sr));
+    const blowDecay = Math.exp(-1 / (0.28 * sr));
+    const turboOn = P.turbo > 0;
+    const boostTarget = load * Math.min(1, rpmN * 1.1);
+
+    for (let i = 0; i < n; i++) {
+      this.gain += (this.tGain - this.gain) * 0.0008;
+
+      // --- crank & combustion ---
+      const a0 = this.angle;
+      let a1 = a0 + dps, wrapped = false;
+      if (a1 >= 720) { a1 -= 720; wrapped = true; }
+      if (rpm > 120) {
+        for (let k = 0; k < P.ev.length; k++) {
+          const ea = P.ev[k][0];
+          if (wrapped ? (ea > a0 || ea <= a1) : (ea > a0 && ea <= a1)) this.fire(P.ev[k][1], load, rpm);
+        }
+      }
+      this.angle = a1;
+
+      let ex = 0;
+      for (let k = 0; k < 8; k++) {
+        const q = this.pulses[k];
+        if (q.t < 0) continue;
+        const x = q.t / q.w;
+        if (x >= 1) { q.t = -1; continue; }
+        const s = Math.sin(Math.PI * x);
+        ex += q.amp * s * s * (1 - 0.5 * x);
+        q.t++;
+      }
+      const exr = ex + raspK * (ex - this.exPrev) * 1.8;
+      this.exPrev = ex;
+
+      // --- exhaust pipe resonances ---
+      const w = this.w;
+      const d1 = this.b1[(w - D1) & this.mask];
+      this.lp1 += 0.45 * (d1 - this.lp1);
+      const o1 = exr + fb * this.lp1;
+      this.b1[w] = o1;
+      const d2 = this.b2[(w - D2) & this.mask];
+      this.lp2 += 0.45 * (d2 - this.lp2);
+      const o2 = exr + fb * 0.9 * this.lp2;
+      this.b2[w] = o2;
+      this.w = (w + 1) & this.mask;
+
+      let body = exr * 0.45 + o1 * 0.32 + o2 * 0.25;
+      this.l1 += a * (body - this.l1);
+      this.l2 += a * (this.l1 - this.l2);
+      body = this.l2 * 1.5;
+
+      // --- firing-frequency body (tracks RPM exactly) ---
+      const ph = TAU * P.cyl * a1 / 720;
+      const thump = (Math.sin(ph) * tw[0] + Math.sin(2 * ph + 0.6) * tw[1] + Math.sin(3 * ph + 1.3) * tw[2]) * thumpAmp * Math.min(1, rpm / 600);
+
+      // --- intake noise ---
+      const nz = Math.random() * 2 - 1;
+      this.n1 += 0.18 * (nz - this.n1);
+      let s = body + thump * 0.55 + this.n1 * P.noise * (0.25 + load) * Math.min(1.2, rpmN) * 3.2;
+
+      // --- turbo whistle & blow-off ---
+      if (turboOn) {
+        this.boost += (boostTarget - this.boost) * 0.00008;
+        this.tPhase += TAU * (1800 + rpm * 1.15) / sr;
+        if (this.tPhase > TAU) this.tPhase -= TAU;
+        s += Math.sin(this.tPhase) * 0.018 * P.turbo * this.boost;
+        if (this.blow > 0.001) {
+          s += (nz - this.n1) * this.blow * 0.28 * P.turbo;
+          this.blow *= blowDecay;
+        }
+      }
+
+      // --- overrun pops & burble ---
+      if (popP > 0 && Math.random() < popP) this.popEnv = 0.5 + Math.random() * 0.9;
+      if (this.popEnv > 0.002) {
+        this.popPh += TAU * 95 / sr;
+        s += (this.n1 * 1.8 + Math.sin(this.popPh) * 0.9) * this.popEnv * 0.55;
+        this.popEnv *= popDecay;
+      }
+
+      // --- DC block, soft clip, level ---
+      const dc = s - this.dcIn + 0.995 * this.dcOut;
+      this.dcIn = s; this.dcOut = dc;
+      let y = Math.tanh(dc * drive * 0.65) * this.vol * this.gain;
+      if (y !== y) { y = 0; this.dcOut = 0; this.l1 = this.l2 = this.lp1 = this.lp2 = 0; this.b1.fill(0); this.b2.fill(0); }
+      out[0][i] = y;
+      if (out[1]) out[1][i] = y;
+    }
+    return true;
+  }
+}
+
+registerProcessor('engine', EngineProcessor);
+if (typeof module !== 'undefined') module.exports = { PROFILES, EngineProcessor };

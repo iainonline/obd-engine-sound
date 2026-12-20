@@ -1,0 +1,435 @@
+'use strict';
+const $ = (s) => document.querySelector(s);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+
+const ENGINES = [
+  ['i4', 'Inline-4'], ['turbo4', 'Turbo 4'], ['v6', 'V6'], ['i6', 'Inline-6'],
+  ['v8', 'V8 muscle'], ['v8flat', 'V8 supercar'], ['flat6', 'Flat-6'],
+];
+
+// ---------- settings ----------
+const defaults = { engine: 'v8', vol: 0.8, pitch: 1, rasp: 0.5, burble: 0.6, bg: true };
+const cfg = Object.assign({}, defaults, JSON.parse(localStorage.getItem('cfg') || '{}'));
+const saveCfg = () => localStorage.setItem('cfg', JSON.stringify(cfg));
+
+// ---------- logging ----------
+const logEl = $('#log');
+function log(m) {
+  logEl.textContent += m + '\n';
+  if (logEl.textContent.length > 20000) logEl.textContent = logEl.textContent.slice(-12000);
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+// ---------- vehicle state ----------
+const V = {
+  source: null, // 'obd' | 'demo'
+  rpm: 0, rpmVel: 0, rpmAt: 0,
+  speed: null, thr: null, load: null, coolant: null,
+  thrMin: 100, thrMax: 0,
+  effort: 0, effortHist: [],
+  burbleAmt: 0, lastHard: 0,
+  maxRpm: 0, muted: false,
+};
+
+function setRpmSample(r) {
+  const now = performance.now();
+  if (V.rpmAt) {
+    const dt = (now - V.rpmAt) / 1000;
+    if (dt > 0.02 && dt < 1.5) V.rpmVel = V.rpmVel * 0.5 + ((r - V.rpm) / dt) * 0.5;
+  }
+  V.rpm = r; V.rpmAt = now;
+  V.maxRpm = Math.max(V.maxRpm, r);
+}
+
+// ---------- audio ----------
+const A = { ctx: null, node: null, dest: null, el: $('#sink') };
+
+async function initAudio() {
+  if (A.ctx) { await A.ctx.resume(); return; }
+  const ctx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
+  await ctx.audioWorklet.addModule('engine-worklet.js');
+  const node = new AudioWorkletNode(ctx, 'engine', { numberOfInputs: 0, outputChannelCount: [2] });
+  A.ctx = ctx; A.node = node;
+  A.dest = ctx.createMediaStreamDestination();
+  routeAudio();
+  node.port.postMessage({ profile: cfg.engine });
+  sendAudioSettings();
+  if ('mediaSession' in navigator) {
+    navigator.mediaSession.metadata = new MediaMetadata({ title: 'Engine sound', artist: 'OBD Engine' });
+    navigator.mediaSession.setActionHandler('pause', () => setMute(true));
+    navigator.mediaSession.setActionHandler('play', () => setMute(false));
+  }
+}
+
+function routeAudio() {
+  if (!A.node) return;
+  A.node.disconnect();
+  if (cfg.bg) {
+    A.node.connect(A.dest);
+    A.el.srcObject = A.dest.stream;
+    A.el.play().catch((e) => log('audio el: ' + e.message));
+  } else {
+    A.el.pause(); A.el.srcObject = null;
+    A.node.connect(A.ctx.destination);
+  }
+}
+
+function sendAudioSettings() {
+  if (!A.node) return;
+  A.node.port.postMessage({ vol: cfg.vol, rasp: cfg.rasp, burble: cfg.burble });
+}
+
+function setMute(m) {
+  V.muted = m;
+  $('#mute').textContent = m ? 'Unmute' : 'Mute';
+}
+
+// 25 Hz: turn vehicle data into synth parameters
+function audioTick() {
+  const now = performance.now();
+  // dead-reckon RPM between OBD samples
+  let rpm = V.rpm;
+  if (V.source === 'obd') {
+    const since = Math.min(0.25, (now - V.rpmAt) / 1000);
+    rpm = Math.max(0, V.rpm + V.rpmVel * since);
+    if (now - V.rpmAt > 3000) rpm = 0; // stale data -> silence
+  }
+  V.rpmShown = rpm;
+
+  // throttle "effort" 0..1 from throttle position and engine load
+  let eff = 0;
+  if (V.thr !== null) {
+    V.thrMin = Math.min(V.thrMin, V.thr);
+    V.thrMax = Math.max(V.thrMax, V.thr);
+    const span = Math.max(V.thrMax - V.thrMin, 35);
+    const t = clamp((V.thr - V.thrMin) / span, 0, 1);
+    const l = V.load !== null ? clamp((V.load - 15) / 70, 0, 1) : t;
+    eff = V.load !== null ? t * 0.75 + l * 0.25 : t;
+  } else if (V.load !== null) {
+    eff = clamp((V.load - 20) / 70, 0, 1);
+  } else {
+    eff = clamp(V.rpmVel / 4000 + 0.15, 0, 1); // last resort: accelerating = effort
+  }
+  V.effort = eff;
+
+  // lift-off detection -> overrun pops / blow-off
+  V.effortHist.push([now, eff]);
+  while (V.effortHist.length && now - V.effortHist[0][0] > 500) V.effortHist.shift();
+  const peak = Math.max(...V.effortHist.map((h) => h[1]));
+  if (eff > 0.45) V.lastHard = now;
+  if (peak > 0.5 && eff < 0.1 && V.liftArmed !== false) {
+    A.node && A.node.port.postMessage({ blow: true });
+    V.liftArmed = false;
+  }
+  if (eff > 0.3) V.liftArmed = true;
+  const sinceHard = (now - V.lastHard) / 1000;
+  const overrun = eff < 0.12 && rpm > 1500 && sinceHard < 4 && V.rpmVel < 200;
+  V.burbleAmt += ((overrun ? 1 : 0) - V.burbleAmt) * (overrun ? 0.15 : 0.08);
+
+  if (A.node) {
+    A.node.port.postMessage({
+      rpm: rpm * cfg.pitch, eff, burbleAmt: V.burbleAmt,
+      gain: !V.muted && V.source && rpm > 200 ? 1 : 0,
+    });
+  }
+}
+
+// ---------- ELM327 over BLE ----------
+const BLE_SERVICES = [0xfff0, 0xffe0, 0xffe5, 0xffb0, 0xfee0, 0x18f0,
+  '000018f0-0000-1000-8000-00805f9b34fb',
+  'e7810a71-73ae-499d-8c15-faa9aef0c3f2',
+  '49535343-fe7d-4ae5-8fa9-9fafd205e455',
+  'ba11f08c-5f14-0b0d-1080-007cbe238851'];
+
+class Obd {
+  constructor() {
+    this.dec = new TextDecoder(); this.enc = new TextEncoder();
+    this.buf = ''; this.pending = null; this.alive = false; this.cw = null; this.cn = null;
+  }
+  async connect(device) {
+    this.dev = device;
+    const server = await device.gatt.connect();
+    let notify = null, write = null;
+    for (const s of await server.getPrimaryServices()) {
+      let chars = [];
+      try { chars = await s.getCharacteristics(); } catch (e) { continue; }
+      for (const c of chars) {
+        const p = c.properties;
+        log(`svc ${s.uuid} chr ${c.uuid} ${Object.keys(p).filter((k) => p[k]).join(',')}`);
+        if (!notify && (p.notify || p.indicate)) notify = c;
+        if (!write && (p.write || p.writeWithoutResponse) && !(p.notify && p.write && false)) {
+          if (!write || c.service === (notify && notify.service)) write = c;
+        }
+      }
+    }
+    // prefer a write char in the same service as notify
+    if (notify) {
+      for (const c of await notify.service.getCharacteristics()) {
+        if (c.properties.write || c.properties.writeWithoutResponse) { write = c; break; }
+      }
+    }
+    if (!notify || !write) throw new Error('No serial-style BLE characteristics found on this device');
+    this.cn = notify; this.cw = write;
+    await notify.startNotifications();
+    notify.addEventListener('characteristicvaluechanged', (e) => this.onNotify(e));
+    this.alive = true;
+  }
+  onNotify(e) {
+    this.buf += this.dec.decode(e.target.value);
+    const i = this.buf.indexOf('>');
+    if (i >= 0) {
+      const r = this.buf.slice(0, i); this.buf = this.buf.slice(i + 1);
+      if (this.pending) {
+        clearTimeout(this.pending.t);
+        const p = this.pending; this.pending = null;
+        p.res(r.replace(/\r/g, '\n').trim());
+      }
+    }
+  }
+  async write(str) {
+    const data = this.enc.encode(str);
+    const noResp = this.cw.properties.writeWithoutResponse;
+    for (let i = 0; i < data.length; i += 20) {
+      const chunk = data.slice(i, i + 20);
+      if (noResp) await this.cw.writeValueWithoutResponse(chunk);
+      else await this.cw.writeValue(chunk);
+    }
+  }
+  send(cmd, timeout = 2500) {
+    return new Promise((res, rej) => {
+      if (this.pending) return rej(new Error('busy'));
+      const t = setTimeout(() => { this.pending = null; rej(new Error('timeout ' + cmd)); }, timeout);
+      this.pending = { res, t };
+      this.buf = '';
+      this.write(cmd + '\r').catch((e) => { clearTimeout(t); this.pending = null; rej(e); });
+    });
+  }
+  disconnect() { this.alive = false; try { this.dev.gatt.disconnect(); } catch (e) { /* */ } }
+}
+
+function parsePid(resp, pid) {
+  const lines = resp.split('\n').map((l) => l.trim()).filter((l) => /^[0-9A-Fa-f ]+$/.test(l));
+  const c = lines.join('').replace(/ /g, '').toUpperCase();
+  const k = c.indexOf('41' + pid);
+  if (k < 0) return null;
+  const h = c.slice(k + 4), b = [];
+  for (let i = 0; i + 1 < h.length; i += 2) b.push(parseInt(h.substr(i, 2), 16));
+  return b.length ? b : null;
+}
+
+let obd = null, session = 0;
+
+async function connectObd() {
+  if (!navigator.bluetooth) {
+    setStatus('Web Bluetooth not available. Use Chrome on Android over HTTPS.', 'err'); return;
+  }
+  stopDemo();
+  await initAudio();
+  let dev;
+  try {
+    dev = await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: BLE_SERVICES });
+  } catch (e) { log('chooser: ' + e.message); return; }
+  const my = ++session;
+  const attempt = async (n) => {
+    setStatus(n ? `Reconnecting (${n})…` : 'Connecting to ' + (dev.name || 'reader') + '…', 'warn');
+    obd = new Obd();
+    await obd.connect(dev);
+    dev.addEventListener('gattserverdisconnected', onDisc);
+  };
+  const onDisc = async () => {
+    dev.removeEventListener('gattserverdisconnected', onDisc);
+    if (my !== session) return;
+    obd.alive = false; V.source = null;
+    for (let n = 1; n <= 4 && my === session; n++) {
+      try { await sleep(1500); await attempt(n); await initElm(my); pollLoop(my); return; } catch (e) { log('reconnect: ' + e.message); }
+    }
+    if (my === session) setStatus('Reader disconnected', 'err');
+  };
+  try {
+    await attempt(0);
+    await initElm(my);
+    pollLoop(my);
+  } catch (e) {
+    log('connect: ' + e.message);
+    setStatus('Connect failed: ' + e.message, 'err');
+  }
+}
+
+async function initElm(my) {
+  setStatus('Initialising reader…', 'warn');
+  const cmds = [['ATZ', 4000], ['ATE0'], ['ATL0'], ['ATS0'], ['ATH0'], ['ATAT1'], ['ATSP0']];
+  for (const [c, t] of cmds) {
+    try { const r = await obd.send(c, t || 2500); log(`> ${c}\n< ${r.replace(/\n/g, ' ')}`); }
+    catch (e) { log(`> ${c} failed: ${e.message}`); if (c === 'ATZ') await sleep(500); }
+  }
+  // first query triggers protocol auto-detect (needs ignition on)
+  setStatus('Looking for the car (ignition on)…', 'warn');
+  for (let i = 0; i < 6 && my === session; i++) {
+    try {
+      const r = await obd.send('010C', 12000);
+      log('< ' + r.replace(/\n/g, ' '));
+      if (parsePid(r, '0C')) break;
+    } catch (e) { log(e.message); }
+    await sleep(500);
+  }
+}
+
+async function pollLoop(my) {
+  V.source = 'obd';
+  setStatus('Live — ' + (obd.dev.name || 'reader'), 'ok');
+  const seq = ['0C', '0C', '11', '0C', '0D', '0C', '04', '0C', '05'];
+  const fails = {};
+  let i = 0, ok = 0;
+  while (my === session && obd.alive) {
+    const pid = seq[i++ % seq.length];
+    if ((fails[pid] || 0) >= 4 && pid !== '0C' && i % 60 !== 0) { await sleep(0); continue; }
+    try {
+      const r = await obd.send('01' + pid, 2500);
+      const b = parsePid(r, pid);
+      if (!b) { fails[pid] = (fails[pid] || 0) + 1; if (pid === '0C') { setStatus('No RPM from car — ignition on / engine running?', 'warn'); await sleep(300); } continue; }
+      fails[pid] = 0;
+      if (pid === '0C' && b.length >= 2) { setRpmSample((b[0] * 256 + b[1]) / 4); if (!ok++) setStatus('Live — ' + (obd.dev.name || 'reader'), 'ok'); }
+      else if (pid === '0D') V.speed = b[0];
+      else if (pid === '11') V.thr = b[0] * 100 / 255;
+      else if (pid === '04') V.load = b[0] * 100 / 255;
+      else if (pid === '05') V.coolant = b[0] - 40;
+    } catch (e) {
+      log(e.message);
+      if (!obd.alive) break;
+      await sleep(200);
+    }
+  }
+}
+
+function disconnectAll() {
+  session++;
+  if (obd) obd.disconnect();
+  V.source = null; stopDemo();
+  setStatus('Not connected', '');
+}
+
+// ---------- demo simulator ----------
+const demo = { on: false, timer: null, speed: 0, gear: 1, rpm: 900, thr: 0, auto: false, t0: 0 };
+const RATIO = [0, 120, 72, 50, 38, 30, 25]; // rpm per km/h
+const ACCEL = [0, 24, 17, 12.5, 9.5, 7.5, 6];
+
+function startDemo() {
+  if (obd) { session++; obd.disconnect(); }
+  demo.on = true; demo.speed = 0; demo.gear = 1; demo.rpm = 900; V.source = 'demo';
+  V.thr = 0; V.load = 25; V.coolant = 88; V.thrMin = 0; V.thrMax = 100;
+  $('#demoBox').hidden = false;
+  setStatus('Demo mode — no car needed', 'ok');
+  let last = performance.now();
+  demo.timer = setInterval(() => {
+    const now = performance.now(), dt = Math.min(0.1, (now - last) / 1000); last = now;
+    let thr = parseFloat($('#thr').value) / 100;
+    if (demo.auto) {
+      const t = ((now - demo.t0) / 1000) % 22;
+      thr = t < 7 ? 1 : t < 10 ? 0 : t < 14 ? 0.25 : t < 17 ? 0.9 : t < 20 ? 0 : 0.1;
+      $('#thr').value = thr * 100;
+    }
+    demo.thr = thr;
+    const idle = 850, red = 6800;
+    const accel = demo.gear > 0 ? ACCEL[demo.gear] : 0;
+    demo.speed += (thr * accel - (2.2 + demo.speed * 0.025) * (1 - thr * 0.8)) * dt;
+    demo.speed = Math.max(0, demo.speed);
+    let coupled = demo.speed * RATIO[demo.gear];
+    if (demo.gear === 1 && demo.speed < 18) coupled = Math.max(coupled, idle + thr * 3600);
+    const target = Math.max(idle, coupled);
+    demo.rpm += (target - demo.rpm) * (1 - Math.exp(-dt * (thr > 0.5 ? 9 : 5)));
+    if (demo.rpm > 6300 && demo.gear < 6) { demo.gear++; demo.rpm *= 0.68; }
+    else if (demo.gear > 1 && ((demo.speed * RATIO[demo.gear - 1] < red - 800 && demo.rpm < 1400) || (thr > 0.8 && demo.rpm < 2600))) { demo.gear--; demo.rpm = Math.min(red, demo.speed * RATIO[demo.gear]); }
+    const r = Math.min(red, demo.rpm);
+    setRpmSample(Math.round(r / 4) * 4);
+    V.speed = Math.round(demo.speed);
+    V.thr = 5 + thr * 90; V.thrMin = 5; V.thrMax = 95;
+    V.load = clamp(20 + thr * 70 - (demo.rpm > 1500 && thr < 0.05 ? 15 : 0), 5, 100);
+  }, 40);
+}
+
+function stopDemo() {
+  if (demo.timer) clearInterval(demo.timer);
+  demo.timer = null; demo.on = false; demo.auto = false;
+  $('#demoBox').hidden = true;
+  $('#auto').classList.remove('on');
+  if (V.source === 'demo') V.source = null;
+}
+
+// ---------- UI ----------
+function setStatus(msg, kind) {
+  $('#status').textContent = msg;
+  $('#dot').className = 'dot ' + (kind || '');
+}
+
+const chips = $('#engines');
+ENGINES.forEach(([k, n]) => {
+  const b = document.createElement('button');
+  b.className = 'chip'; b.textContent = n; b.dataset.k = k;
+  b.onclick = () => { cfg.engine = k; saveCfg(); markEngine(); A.node && A.node.port.postMessage({ profile: k }); };
+  chips.appendChild(b);
+});
+function markEngine() { chips.querySelectorAll('.chip').forEach((b) => b.classList.toggle('on', b.dataset.k === cfg.engine)); }
+markEngine();
+
+[['vol', 'vol'], ['pitch', 'pitch'], ['rasp', 'rasp'], ['burble', 'burble']].forEach(([id, key]) => {
+  const el = $('#' + id);
+  el.value = cfg[key];
+  el.oninput = () => { cfg[key] = parseFloat(el.value); saveCfg(); sendAudioSettings(); };
+});
+$('#bg').checked = cfg.bg;
+$('#bg').onchange = (e) => { cfg.bg = e.target.checked; saveCfg(); routeAudio(); };
+
+$('#connect').onclick = connectObd;
+$('#demo').onclick = async () => { await initAudio(); startDemo(); keepAwake(); };
+$('#stop').onclick = disconnectAll;
+$('#mute').onclick = () => setMute(!V.muted);
+$('#auto').onclick = () => { demo.auto = !demo.auto; demo.t0 = performance.now(); $('#auto').classList.toggle('on', demo.auto); };
+$('#logBtn').onclick = () => { logEl.hidden = !logEl.hidden; };
+$('#connect').addEventListener('click', keepAwake);
+
+let wl = null;
+async function keepAwake() {
+  try { if ('wakeLock' in navigator) wl = await navigator.wakeLock.request('screen'); } catch (e) { /* */ }
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && V.source) keepAwake(); });
+
+// gauge
+const cv = $('#gauge'), g = cv.getContext('2d');
+function draw() {
+  const dpr = window.devicePixelRatio || 1;
+  const w = cv.clientWidth, h = cv.clientHeight;
+  if (cv.width !== w * dpr) { cv.width = w * dpr; cv.height = h * dpr; }
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, h);
+  const cx = w / 2, cy = h * 0.55, R = Math.min(w, h * 1.1) * 0.42;
+  const max = Math.ceil(Math.max(6000, V.maxRpm * 1.1) / 1000) * 1000;
+  const a0 = Math.PI * 0.75, span = Math.PI * 1.5;
+  const rpm = V.rpmShown || 0;
+  g.lineCap = 'round';
+  g.lineWidth = 14; g.strokeStyle = '#1b2027';
+  g.beginPath(); g.arc(cx, cy, R, a0, a0 + span); g.stroke();
+  const frac = clamp(rpm / max, 0, 1);
+  g.strokeStyle = frac > 0.85 ? '#ff5a4d' : '#ffb020';
+  g.beginPath(); g.arc(cx, cy, R, a0, a0 + span * frac); g.stroke();
+  g.fillStyle = '#7d8794'; g.font = '12px system-ui'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  for (let k = 0; k <= max; k += 1000) {
+    const a = a0 + span * (k / max), r = R - 26;
+    g.fillText(k / 1000, cx + Math.cos(a) * r, cy + Math.sin(a) * r);
+  }
+  g.fillStyle = '#f3f5f7'; g.font = `600 ${Math.round(R * 0.46)}px system-ui`;
+  g.fillText(Math.round(rpm), cx, cy - 2);
+  g.fillStyle = '#7d8794'; g.font = '13px system-ui';
+  g.fillText('RPM', cx, cy + R * 0.3);
+  const f = (v, d = 0) => (v === null || v === undefined ? '–' : v.toFixed(d));
+  $('#vSpeed').textContent = f(V.speed);
+  $('#vThr').textContent = f(V.thr);
+  $('#vLoad').textContent = f(V.load);
+  $('#vCool').textContent = f(V.coolant);
+  $('#vEff').style.width = Math.round(V.effort * 100) + '%';
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+setInterval(audioTick, 40);
+
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
