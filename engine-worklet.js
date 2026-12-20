@@ -122,6 +122,7 @@ class EngineProcessor extends AudioWorkletProcessor {
     const out = outputs[0];
     const n = out[0].length;
     const sr = this.sr, P = this.p;
+    if (this.tGain === 0 && this.gain < 0.0005) { this.gain = 0; for (const c of out) c.fill(0); this.rpm = this.tRpm; return true; }
 
     this.rpm += (this.tRpm - this.rpm) * (1 - Math.exp(-n / (sr * 0.07)));
     this.eff += (this.tEff - this.eff) * (1 - Math.exp(-n / (sr * 0.06)));

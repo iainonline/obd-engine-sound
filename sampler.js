@@ -38,12 +38,15 @@ function makeBangs(ctx, buf, count = 10) {
   let top = 0;
   for (const v of src) top = Math.max(top, Math.abs(v));
   for (let k = 0; k < count; k++) {
-    const len = Math.floor(sr * (0.09 + 0.16 * Math.random())), b = ctx.createBuffer(1, len, sr), d = b.getChannelData(0);
+    const len = Math.floor(sr * (0.18 + 0.16 * Math.random())), b = ctx.createBuffer(1, len, sr), d = b.getChannelData(0);
     const from = Math.floor(Math.random() * Math.max(1, Math.min(src.length, sr * 5) - len));
-    const hz = 55 + Math.random() * 60, tau = len * (0.12 + 0.12 * Math.random());
+    const hz = 55 + Math.random() * 60, tau = len * (0.16 + 0.08 * Math.random());
+    let lp = 0;
+    const a = 1 - Math.exp(-2 * Math.PI * 1100 / sr);
     for (let i = 0; i < len; i++) {
-      const env = Math.min(1, i / (sr * 0.001)) * Math.exp(-i / tau);
-      d[i] = (src[from + i] / (top || 1) * 1.5 + Math.sin(2 * Math.PI * hz * i / sr) * 0.7) * env * 0.7;
+      const env = Math.min(1, i / (sr * 0.008)) * Math.exp(-i / tau) * Math.min(1, (len - i) / (sr * 0.02));
+      lp += a * (src[from + i] / (top || 1) - lp);
+      d[i] = (lp * 1.3 + Math.sin(2 * Math.PI * hz * i / sr) * 0.55) * env * 0.7;
     }
     out.push(b);
   }
@@ -73,7 +76,7 @@ function createSampler(ctx, dest) {
   const stopAll = () => { [...(layers || []), pops].forEach((l) => l && l.src.stop()); layers = pops = null; };
 
   // used by every voice, including the built-in synth ones
-  let bangs = [], carHorn = null;
+  let bangs = [], carHorn = null, nextPop = 0;
   const ready = Promise.all([
     load('bang').then((b) => { bangs = makeBangs(ctx, b); }),
     load('carhorn').then((b) => { carHorn = b; }),
@@ -91,8 +94,8 @@ function createSampler(ctx, dest) {
   function crackle(strength, t = ctx.currentTime) {
     if (!set || !set.pops || strength <= 0) return;
     let when = t + 0.08;
-    const n = 3 + Math.round(strength * 5);
-    for (let i = 0; i < n; i++) { pop(when, (1.3 - i / n) * strength); when += 0.05 + Math.random() * 0.13; }
+    const n = 2 + Math.round(strength * 2);
+    for (let i = 0; i < n; i++) { pop(when, (1 - 0.6 * i / n) * strength); when += 0.14 + Math.random() * 0.14; }
   }
 
   async function select(key) {
@@ -142,8 +145,9 @@ function createSampler(ctx, dest) {
     tone.frequency.setTargetAtTime(set.open ? 16000 : Math.min(16000, 1400 + 9000 * Math.pow(eff, 0.8) + rpm * 0.6), t, 0.08);
     if (pops) pops.gain.gain.setTargetAtTime(burble * 0.5, t, 0.07);
     // gurgle: random small pops while coasting, a bigger one now and then (called every 40 ms)
-    if (running && set.pops && burble > 0 && Math.random() < burble * 0.45) {
-      pop(t + Math.random() * 0.04, Math.random() < 0.12 ? 0.9 : 0.2 + 0.35 * Math.random());
+    if (running && set.pops && burble > 0.15 && t >= nextPop) {
+      pop(t + 0.02, 0.15 + 0.3 * Math.random());
+      nextPop = t + (0.25 + 0.6 * Math.random()) / Math.min(1, burble * 1.7);
     }
   }
 
@@ -177,8 +181,8 @@ function createSampler(ctx, dest) {
     }
     if (current === 'truck') return play('brake', t + 0.05);
     if (!sporty || !set.pops) return;
-    if (dir === 'up') { pop(t + 0.09, 1.4); pop(t + 0.15, 0.7); }
-    else { pop(t + 0.16, 0.8); pop(t + 0.27, 0.6); pop(t + 0.4, 0.45); }
+    if (dir === 'up') pop(t + 0.09, 0.9);
+    else { pop(t + 0.16, 0.5); pop(t + 0.36, 0.35); }
   }
 
   return { select, update, start, shift, play, crackle, loaded: ready, has: (kind) => !!shots[kind], ready: () => !!layers };
