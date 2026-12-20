@@ -1,5 +1,5 @@
-const C = 'obd-engine-v6';
-const FILES = ['./', 'index.html', 'app.js', 'sampler.js', 'sounds/v8_idle.mp3', 'sounds/v8_mid.mp3', 'sounds/v8_high.mp3', 'sounds/t4_idle.mp3', 'sounds/t4_mid.mp3', 'sounds/t4_high.mp3', 'sounds/start.mp3', 'sounds/pops.mp3', 'dash.js', 'trips.js', 'codes.js', 'engine-worklet.js', 'manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png', 'privacy.html'];
+const C = 'obd-engine-v8';
+const FILES = ['./', 'index.html', 'app.js', 'sampler.js', 'sounds/v8_idle.mp3', 'sounds/v8_mid.mp3', 'sounds/v8_high.mp3', 'sounds/t4_idle.mp3', 'sounds/t4_mid.mp3', 'sounds/t4_high.mp3', 'sounds/start.mp3', 'sounds/pops.mp3', 'sounds/tk_idle_2.mp3', 'sounds/tk_mid_1.mp3', 'sounds/tk_high_1.mp3', 'sounds/tr_idle_2.mp3', 'sounds/tr_mid_2.mp3', 'sounds/tr_high_1.mp3', 'sounds/tk_horn.mp3', 'sounds/tk_air.mp3', 'sounds/tk_start.mp3', 'sounds/tr_horn.mp3', 'dash.js', 'trips.js', 'codes.js', 'engine-worklet.js', 'manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png', 'privacy.html'];
 self.addEventListener('install', (e) => { e.waitUntil(caches.open(C).then((c) => c.addAll(FILES))); self.skipWaiting(); });
 self.addEventListener('activate', (e) => { e.waitUntil(caches.keys().then((k) => Promise.all(k.filter((x) => x !== C).map((x) => caches.delete(x))))); });
 self.addEventListener('fetch', (e) => {

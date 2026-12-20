@@ -72,7 +72,7 @@ function tach(cx, cy, r) {
   }
   text(fmt(spd(V.speed)), cx, cy - r * 0.08, r * 0.52);
   text(imperial() ? 'mph' : 'km/h', cx, cy + r * 0.24, r * 0.11, COL.dim);
-  text(Math.round(rpm) + ' rpm', cx, cy + r * 0.54, r * 0.14, COL.acc);
+  text(Math.round(rpm) + ' rpm' + (rev.on ? '  ·  R' : gearbox.gear ? '  ·  G' + gearbox.gear : ''), cx, cy + r * 0.54, r * 0.14, COL.acc);
 }
 
 function gMeter(cx, cy, r) {

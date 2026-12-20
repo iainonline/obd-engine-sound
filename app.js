@@ -5,6 +5,7 @@ const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 
 const ENGINES = [
   ['v8real', 'V8 (recorded)'], ['t4real', 'Turbo 4 (recorded)'],
+  ['truck', 'Diesel truck'], ['train', 'Steam train'],
   ['i4', 'Inline-4'], ['turbo4', 'Turbo 4'], ['v6', 'V6'], ['i6', 'Inline-6'],
   ['v8', 'V8 muscle'], ['v8flat', 'V8 supercar'], ['flat6', 'Flat-6'], ['v10', 'Race V10'],
   ['electric', 'Electric'], ['spaceship', 'Spaceship'], ['jet', 'Jet'],
@@ -12,12 +13,14 @@ const ENGINES = [
 
 // Redlines are approximate; they only set the gauge and the demo shift points.
 const CARS = {
-  metris2021: { name: 'Van, 2.0L turbo petrol', redline: 6250, engine: 't4real' },
-  other: { name: 'Other car', redline: 6800, engine: null },
+  metris2021: { name: 'Van, 2.0L turbo petrol', redline: 6250, engine: 't4real',
+    // 9-speed automatic ratios; perKmh = assumed engine rpm per km/h in a 1:1 gear (self-corrects)
+    gears: [5.35, 3.24, 2.25, 1.64, 1.21, 1.0, 0.865, 0.717, 0.601], perKmh: 29 },
+  other: { name: 'Other car', redline: 6800, engine: null, gears: [3.6, 2.1, 1.45, 1.1, 0.87, 0.72], perKmh: 34 },
 };
 
 // ---------- settings ----------
-const defaults = { car: 'metris2021', engine: 'v8real', vol: 0.8, pitch: 0.85, rasp: 0.4, burble: 0.6, bass: 8, bg: false, startup: true, shift: true };
+const defaults = { car: 'metris2021', engine: 'v8real', vol: 0.8, pitch: 0.85, rasp: 0.4, burble: 0.6, bass: 8, reverse: true, bg: false, startup: true, shifts: 'sport' };
 const saved = JSON.parse(localStorage.getItem('cfg') || '{}');
 if (!saved.car) delete saved.engine; // settings from before the car option: take the car's sound
 if (!(saved.sound >= 2)) { delete saved.pitch; delete saved.rasp; delete saved.bg; } // new sound model: new defaults
@@ -56,6 +59,55 @@ function setRpmSample(r) {
   V.maxRpm = Math.max(V.maxRpm, r);
 }
 
+// ---------- gear estimate ----------
+// The car doesn't report its gear, so match rpm / speed against the gearbox ratios.
+const gearbox = { gear: null, perKmh: null, car: null, cand: null, seen: 0 };
+function estimateGear(rpm, kmh) {
+  const c = car();
+  if (gearbox.car !== cfg.car) Object.assign(gearbox, { car: cfg.car, gear: null, perKmh: Number(localStorage.getItem('perKmh.' + cfg.car)) || c.perKmh });
+  if (kmh === null || kmh < 6 || rpm < 500) { gearbox.gear = null; return; }
+  const ratio = rpm / kmh / gearbox.perKmh;
+  let best = 0, err = Infinity;
+  c.gears.forEach((g, i) => { const e = Math.log(ratio / g); if (Math.abs(e) < Math.abs(err)) { err = e; best = i; } });
+  if (Math.abs(err) > 0.12) return; // shifting or converter slip: keep the last gear
+  if (best + 1 !== gearbox.cand) { gearbox.cand = best + 1; gearbox.seen = 0; }
+  if (++gearbox.seen >= 6) gearbox.gear = gearbox.cand; // steady for about 1/4 second
+  // learn the real tyre / final-drive figure from steady cruising
+  if (gearbox.seen > 25 && kmh > 30 && Math.abs(err) < 0.1) {
+    gearbox.perKmh = clamp(gearbox.perKmh * Math.exp(err * 0.01), c.perKmh * 0.8, c.perKmh * 1.2);
+    if (gearbox.seen % 100 === 0) localStorage.setItem('perKmh.' + cfg.car, gearbox.perKmh.toFixed(2));
+  }
+}
+
+// ---------- reverse ----------
+// OBD speed has no direction, so watch which way the phone is pushed when the car moves off.
+const rev = { on: false, pushes: [], startedAt: 0, decided: false };
+function detectReverse(now, kmh) {
+  if (V.source === 'demo') { rev.on = $('#demoRev').checked; return; }
+  if (!V.source || kmh === null || !G.seen) { rev.on = false; return; }
+  rev.pushes.push([now, G.lon]);
+  while (rev.pushes.length && now - rev.pushes[0][0] > 1800) rev.pushes.shift();
+  if (kmh === 0) { rev.on = false; rev.decided = false; rev.startedAt = 0; return; }
+  if (rev.decided) { if (kmh > 25) rev.on = false; return; }
+  rev.startedAt = rev.startedAt || now;
+  if (now - rev.startedAt < 500) return;
+  const push = rev.pushes.reduce((s, p) => s + p[1], 0) / rev.pushes.length;
+  rev.on = push < -0.03 && kmh < 25;
+  rev.decided = true;
+}
+
+// quiet gear whine; deliberately no beeper, which people outside couldn't hear
+function reverseSound(kmh, audible) {
+  if (!A.whine) {
+    const o = A.ctx.createOscillator(), g = A.ctx.createGain();
+    o.type = 'triangle'; g.gain.value = 0; o.connect(g).connect(A.mix); o.start();
+    A.whine = { o, g };
+  }
+  const t = A.ctx.currentTime, on = audible && rev.on && cfg.reverse && kmh > 0;
+  A.whine.o.frequency.setTargetAtTime(260 + kmh * 38, t, 0.08);
+  A.whine.g.gain.setTargetAtTime(on ? 0.08 * cfg.vol : 0, t, 0.06);
+}
+
 // ---------- audio ----------
 const A = { ctx: null, node: null, dest: null, el: $('#sink') };
 
@@ -78,7 +130,15 @@ function masterChain(ctx, src) {
   verb.buffer = ir; wet.gain.value = 0.35;
   out.threshold.value = -10; out.knee.value = 8; out.ratio.value = 8; out.attack.value = 0.005; out.release.value = 0.12;
   top.connect(out); top.connect(verb).connect(wet).connect(out);
-  return { bass, out };
+  // safety limiter: transparent below 0.8, rounds off spikes the compressor misses
+  const pre = ctx.createGain(), clip = ctx.createWaveShaper();
+  pre.gain.value = 0.5; // the shaper only accepts -1..1, so feed it at half level
+  clip.curve = Float32Array.from({ length: 2049 }, (_, i) => {
+    const v = (i / 1024 - 1) * 2, a = Math.abs(v);
+    return a <= 0.8 ? v : Math.sign(v) * (0.8 + 0.18 * Math.tanh((a - 0.8) / 0.18));
+  });
+  out.connect(pre).connect(clip);
+  return { bass, out: clip };
 }
 
 async function initAudio() {
@@ -90,6 +150,7 @@ async function initAudio() {
   const mix = ctx.createGain();
   node.connect(mix);
   A.sampler = createSampler(ctx, mix);
+  A.mix = mix;
   A.chain = masterChain(ctx, mix);
   A.dest = ctx.createMediaStreamDestination();
   routeAudio();
@@ -136,6 +197,7 @@ function setMute(m) {
   $('#mute').textContent = m ? 'Unmute' : 'Mute';
 }
 
+let wasMoving = false;
 function showLink() {
   const linked = !!(obd && obd.alive);
   $('#connect').hidden = linked;
@@ -146,9 +208,29 @@ function showLink() {
   $('#stop').hidden = !linked && !demo.on;
 }
 
+// one gear change: sound now, and for downshifts a short rev-match blip
+function gearChange(dir, now) {
+  if (cfg.shifts === 'off' || !A.node || now - (V.shiftAt || 0) < (dir === 'up' ? 900 : 1500)) return;
+  V.shiftAt = now;
+  if (dir === 'down') V.blipAt = now;
+  if (SAMPLE_SETS[cfg.engine]) { if (cfg.engine !== 'train') A.sampler.shift(dir, cfg.shifts === 'sport'); }
+  else if (dir === 'up') A.node.port.postMessage({ shift: true });
+}
+// extra revs (and throttle) during a downshift blip: quick rise, slower fall
+function blip(now) {
+  const t = (now - (V.blipAt ?? -1e9)) / 1000;
+  if (t > 0.7 || cfg.engine === 'train') return 0;
+  return (cfg.shifts === 'sport' ? 1100 : 550) * (t < 0.12 ? t / 0.12 : Math.max(0, 1 - (t - 0.12) / 0.58));
+}
+
 // 25 Hz: turn vehicle data into synth parameters
 function audioTick() {
   showLink();
+  const noHorn = !(A.sampler && A.sampler.has('horn'));
+  $('#horn').hidden = noHorn; $('#dashHorn').hidden = noHorn;
+  // air brakes hiss when the truck comes to a stop
+  if (V.source && !V.muted && wasMoving && V.speed === 0) A.sampler && A.sampler.play('brake');
+  if (V.speed > 8) wasMoving = true; else if (V.speed === 0 || V.speed === null) wasMoving = false;
   const now = performance.now();
   // dead-reckon RPM between OBD samples
   let rpm = V.rpm;
@@ -200,20 +282,38 @@ function audioTick() {
   // gear change: revs fall sharply while driving under power
   V.rpmHist = (V.rpmHist || []).filter((h) => now - h[0] < 450);
   V.rpmHist.push([now, rpm]);
-  if (cfg.shift && running && V.speed > 8 && peak > 0.2 && now - (V.shiftAt || 0) > 1200 &&
+  if (running && gearbox.gear === null && !rev.on && V.speed > 8 && peak > 0.2 &&
       Math.max(...V.rpmHist.map((h) => h[1])) - rpm > 500) {
-    V.shiftAt = now; V.rpmHist = [];
-    if (A.node) { if (SAMPLE_SETS[cfg.engine]) A.sampler.shift(); else A.node.port.postMessage({ shift: true }); }
+    V.rpmHist = [];
+    gearChange('up', now);
   }
+
+  // gear: from the simulator in demo mode, otherwise estimated
+  if (V.source === 'demo') gearbox.gear = V.speed > 3 ? demo.gear : null;
+  else if (V.source) estimateGear(rpm, V.speed); else gearbox.gear = null;
+  detectReverse(now, V.speed);
+  const gear = rev.on ? null : gearbox.gear, kmh = V.speed || 0;
+  if (A.ctx) reverseSound(kmh, !V.muted && !!V.source && rpm > 200);
+  // low gears pull harder, tall gears sound relaxed; easy highway cruising is a bit quieter
+  const top = car().gears.length;
+  const pull = gear === null ? 1 : 1.18 - 0.36 * ((gear - 1) / (top - 1));
+  const tone = clamp(eff * pull, 0, 1);
+  const cruise = 1 - 0.25 * clamp((kmh - 60) / 50, 0, 1) * (1 - eff);
+  // gear changes reported by the estimator
+  if (running && gear !== null && V.lastGear != null && gear !== V.lastGear && kmh > 8) gearChange(gear > V.lastGear ? 'up' : 'down', now);
+  const extra = blip(now);
+  if (gear !== null) V.lastGear = gear; else if (kmh < 6) V.lastGear = null;
 
   if (A.node) {
     const recorded = !!SAMPLE_SETS[cfg.engine];
     A.node.port.postMessage({
-      rpm: rpm * cfg.pitch, eff, burbleAmt: V.burbleAmt,
+      rpm: (rpm + extra) * cfg.pitch, eff: Math.max(tone, extra / 1400), burbleAmt: V.burbleAmt,
       gain: !recorded && !V.muted && V.source && rpm > 200 ? 1 : 0,
     });
-    A.sampler.update({ rpm, eff, on: recorded && !V.muted && !!V.source && rpm > 200,
-      vol: cfg.vol, pitch: cfg.pitch / 0.85, burble: V.burbleAmt * cfg.burble });
+    // the train chuffs with road speed, not engine revs
+    const voiceRpm = cfg.engine === 'train' && V.speed !== null ? Math.min(4600, 850 + kmh * 42) : rpm;
+    A.sampler.update({ rpm: voiceRpm + extra, eff: Math.max(tone, extra / 1400), on: recorded && !V.muted && !!V.source && rpm > 200,
+      vol: cfg.vol * cruise * (rev.on ? 0.5 : 1), pitch: cfg.pitch / 0.85, burble: V.burbleAmt * cfg.burble });
   }
 }
 
@@ -390,7 +490,7 @@ async function pollLoop(my) {
   V.source = 'obd';
   setStatus('Live — ' + (obd.dev.name || 'reader'), 'ok');
   const slow = ['0B', '05', '0B', '0F', '0B', '2F', '0B', '33', '0B', 'RV'];
-  const seq = ['0C', '11', '0C', '0D', '0C', '04', '0C', 'slow'];
+  const seq = ['0C', '11', '0C', '0D', '0C', '04', '0C', '0D', '0C', 'slow'];
   let n = 0;
   const fails = {};
   let i = 0, ok = 0;
@@ -519,7 +619,9 @@ sel.onchange = () => {
   el.value = cfg[key];
   el.oninput = () => { cfg[key] = parseFloat(el.value); saveCfg(); sendAudioSettings(); };
 });
-['startup', 'shift'].forEach((k) => {
+$('#shifts').value = cfg.shifts;
+$('#shifts').onchange = (e) => { cfg.shifts = e.target.value; saveCfg(); };
+['startup', 'reverse'].forEach((k) => {
   const el = $('#' + k + 'Fx');
   el.checked = cfg[k];
   el.onchange = () => { cfg[k] = el.checked; saveCfg(); };
@@ -527,6 +629,7 @@ sel.onchange = () => {
 $('#bg').checked = cfg.bg;
 $('#bg').onchange = (e) => { cfg.bg = e.target.checked; saveCfg(); routeAudio(); };
 
+$('#horn').onclick = $('#dashHorn').onclick = () => { if (A.ctx && !V.muted) { A.ctx.resume(); A.sampler.play('horn'); } };
 $('#connect').onclick = connectObd;
 $('#demo').onclick = async () => { await initAudio(); startDemo(); keepAwake(); };
 $('#stop').onclick = disconnectAll;
@@ -567,7 +670,7 @@ function draw() {
   g.fillStyle = '#f3f5f7'; g.font = `600 ${Math.round(R * 0.46)}px system-ui`;
   g.fillText(Math.round(rpm), cx, cy - 2);
   g.fillStyle = '#7d8794'; g.font = '13px system-ui';
-  g.fillText('RPM', cx, cy + R * 0.3);
+  g.fillText(rev.on ? 'RPM · reverse' : gearbox.gear ? 'RPM · gear ' + gearbox.gear : 'RPM', cx, cy + R * 0.3);
   const f = (v, d = 0) => (v === null || v === undefined ? '–' : v.toFixed(d));
   $('#vSpeed').textContent = f(spd(V.speed));
   $('#uSpeed').textContent = imperial() ? 'mph' : 'km/h';
