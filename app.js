@@ -4,6 +4,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 
 const ENGINES = [
+  ['v8real', 'V8 (recorded)'], ['t4real', 'Turbo 4 (recorded)'],
   ['i4', 'Inline-4'], ['turbo4', 'Turbo 4'], ['v6', 'V6'], ['i6', 'Inline-6'],
   ['v8', 'V8 muscle'], ['v8flat', 'V8 supercar'], ['flat6', 'Flat-6'], ['v10', 'Race V10'],
   ['electric', 'Electric'], ['spaceship', 'Spaceship'], ['jet', 'Jet'],
@@ -11,16 +12,17 @@ const ENGINES = [
 
 // Redlines are approximate; they only set the gauge and the demo shift points.
 const CARS = {
-  metris2021: { name: 'Van, 2.0L turbo petrol', redline: 6250, engine: 'turbo4' },
+  metris2021: { name: 'Van, 2.0L turbo petrol', redline: 6250, engine: 't4real' },
   other: { name: 'Other car', redline: 6800, engine: null },
 };
 
 // ---------- settings ----------
-const defaults = { car: 'metris2021', engine: 'turbo4', vol: 0.8, pitch: 0.85, rasp: 0.4, burble: 0.6, bass: 8, bg: false, startup: true, shift: true };
+const defaults = { car: 'metris2021', engine: 'v8real', vol: 0.8, pitch: 0.85, rasp: 0.4, burble: 0.6, bass: 8, bg: false, startup: true, shift: true };
 const saved = JSON.parse(localStorage.getItem('cfg') || '{}');
 if (!saved.car) delete saved.engine; // settings from before the car option: take the car's sound
-if (saved.sound !== 2) { delete saved.pitch; delete saved.rasp; delete saved.bg; } // new sound model: new defaults
-const cfg = Object.assign({}, defaults, saved, { sound: 2 });
+if (!(saved.sound >= 2)) { delete saved.pitch; delete saved.rasp; delete saved.bg; } // new sound model: new defaults
+if (saved.sound !== 3) delete saved.engine; // switch to the recorded sounds once
+const cfg = Object.assign({}, defaults, saved, { sound: 3 });
 const car = () => CARS[cfg.car] || CARS.other;
 const saveCfg = () => localStorage.setItem('cfg', JSON.stringify(cfg));
 
@@ -85,10 +87,13 @@ async function initAudio() {
   await ctx.audioWorklet.addModule('engine-worklet.js');
   const node = new AudioWorkletNode(ctx, 'engine', { numberOfInputs: 0, outputChannelCount: [2] });
   A.ctx = ctx; A.node = node;
-  A.chain = masterChain(ctx, node);
+  const mix = ctx.createGain();
+  node.connect(mix);
+  A.sampler = createSampler(ctx, mix);
+  A.chain = masterChain(ctx, mix);
   A.dest = ctx.createMediaStreamDestination();
   routeAudio();
-  node.port.postMessage({ profile: cfg.engine });
+  selectEngine();
   sendAudioSettings();
   if ('mediaSession' in navigator) {
     navigator.mediaSession.metadata = new MediaMetadata({ title: 'Engine sound', artist: 'OBD Engine' });
@@ -111,9 +116,18 @@ function routeAudio() {
   }
 }
 
+// switch voice: recorded loops or the built-in synth
+function selectEngine() {
+  if (!A.node) return;
+  A.node.port.postMessage({ profile: cfg.engine });
+  const recorded = !!SAMPLE_SETS[cfg.engine];
+  A.chain.bass.gain.value = recorded ? cfg.bass * 0.5 : cfg.bass;
+  A.sampler.select(cfg.engine).catch((e) => { log(e.message); setStatus('Could not load sounds. Check your internet and pick the engine again.', 'err'); });
+}
+
 function sendAudioSettings() {
   if (!A.node) return;
-  A.chain.bass.gain.value = cfg.bass;
+  A.chain.bass.gain.value = SAMPLE_SETS[cfg.engine] ? cfg.bass * 0.5 : cfg.bass;
   A.node.port.postMessage({ vol: cfg.vol, rasp: cfg.rasp, burble: cfg.burble });
 }
 
@@ -178,7 +192,9 @@ function audioTick() {
   // start-up sound after real silence only, so stop/start at lights doesn't replay it
   const running = !!V.source && rpm > 300;
   if (running) {
-    if (cfg.startup && now - (V.ranAt ?? -1e9) > 45000) A.node && A.node.port.postMessage({ start: true });
+    if (cfg.startup && now - (V.ranAt ?? -1e9) > 45000 && A.node) {
+      if (SAMPLE_SETS[cfg.engine]) A.sampler.start(); else A.node.port.postMessage({ start: true });
+    }
     V.ranAt = now;
   }
   // gear change: revs fall sharply while driving under power
@@ -187,14 +203,17 @@ function audioTick() {
   if (cfg.shift && running && V.speed > 8 && peak > 0.2 && now - (V.shiftAt || 0) > 1200 &&
       Math.max(...V.rpmHist.map((h) => h[1])) - rpm > 500) {
     V.shiftAt = now; V.rpmHist = [];
-    A.node && A.node.port.postMessage({ shift: true });
+    if (A.node) { if (SAMPLE_SETS[cfg.engine]) A.sampler.shift(); else A.node.port.postMessage({ shift: true }); }
   }
 
   if (A.node) {
+    const recorded = !!SAMPLE_SETS[cfg.engine];
     A.node.port.postMessage({
       rpm: rpm * cfg.pitch, eff, burbleAmt: V.burbleAmt,
-      gain: !V.muted && V.source && rpm > 200 ? 1 : 0,
+      gain: !recorded && !V.muted && V.source && rpm > 200 ? 1 : 0,
     });
+    A.sampler.update({ rpm, eff, on: recorded && !V.muted && !!V.source && rpm > 200,
+      vol: cfg.vol, pitch: cfg.pitch / 0.85, burble: V.burbleAmt * cfg.burble });
   }
 }
 
@@ -480,7 +499,7 @@ const chips = $('#engines');
 ENGINES.forEach(([k, n]) => {
   const b = document.createElement('button');
   b.className = 'chip'; b.textContent = n; b.dataset.k = k;
-  b.onclick = () => { cfg.engine = k; saveCfg(); markEngine(); A.node && A.node.port.postMessage({ profile: k }); };
+  b.onclick = () => { cfg.engine = k; saveCfg(); markEngine(); selectEngine(); };
   chips.appendChild(b);
 });
 function markEngine() { chips.querySelectorAll('.chip').forEach((b) => b.classList.toggle('on', b.dataset.k === cfg.engine)); }
@@ -492,8 +511,7 @@ sel.value = cfg.car;
 sel.onchange = () => {
   cfg.car = sel.value;
   if (car().engine) cfg.engine = car().engine;
-  saveCfg(); markEngine();
-  A.node && A.node.port.postMessage({ profile: cfg.engine });
+  saveCfg(); markEngine(); selectEngine();
 };
 
 [['vol', 'vol'], ['bass', 'bass'], ['pitch', 'pitch'], ['rasp', 'rasp'], ['burble', 'burble']].forEach(([id, key]) => {
