@@ -75,7 +75,7 @@ async function readCodes() {
 function renderCodes(res) {
   const box = $('#codeList'); box.textContent = '';
   const add = (tag, cls, text) => { const el = document.createElement(tag); el.className = cls; el.textContent = text; box.appendChild(el); return el; };
-  if (res.demo) add('p', 'note', 'DEMO MODE: these are example codes, not from your van.');
+  if (res.demo) add('p', 'note', 'DEMO MODE: these are example codes, not from your car.');
   add('p', 'lamp' + (res.mil ? ' lit' : ''), res.mil === null ? 'Check-engine light: unknown' : res.mil ? 'Check-engine light: ON' : 'Check-engine light: off');
   for (const [key, title] of [['stored', 'Stored codes'], ['pending', 'Pending (seen, not yet confirmed)'], ['permanent', 'Permanent']]) {
     add('div', 'lbl', title);
@@ -84,12 +84,12 @@ function renderCodes(res) {
     else if (!list.length) add('p', 'note', 'None reported.');
     else list.forEach((c) => {
       const a = add('a', 'code', '');
-      a.href = 'https://www.google.com/search?q=' + encodeURIComponent(c + ' Mercedes Metris 2.0L'); a.target = '_blank'; a.rel = 'noopener';
+      a.href = 'https://www.google.com/search?q=' + encodeURIComponent(c + ' OBD-II code'); a.target = '_blank'; a.rel = 'noopener';
       const b = document.createElement('b'), s = document.createElement('span');
       b.textContent = c; s.textContent = describeCode(c); a.append(b, s);
     });
   }
-  add('p', 'note', 'Covers engine and emissions codes only. ABS, airbag and other Mercedes modules need a dealer-level scanner. Tap a code to search for it.');
+  add('p', 'note', 'Covers engine and emissions codes only. ABS, airbag and other modules need a dealer-level scanner. Tap a code to search for it.');
 }
 
 $('#codeBtn').onclick = () => { $('#codes').hidden = false; };

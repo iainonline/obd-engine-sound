@@ -11,7 +11,7 @@ const ENGINES = [
 
 // Redlines are approximate; they only set the gauge and the demo shift points.
 const CARS = {
-  metris2021: { name: 'Mercedes Metris 2021 (2.0L turbo)', redline: 6250, engine: 'turbo4' },
+  metris2021: { name: 'Van, 2.0L turbo petrol', redline: 6250, engine: 'turbo4' },
   other: { name: 'Other car', redline: 6800, engine: null },
 };
 
