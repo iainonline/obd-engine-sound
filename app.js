@@ -16,10 +16,11 @@ const CARS = {
 };
 
 // ---------- settings ----------
-const defaults = { car: 'metris2021', engine: 'turbo4', vol: 0.8, pitch: 1, rasp: 0.5, burble: 0.6, bg: true, startup: true, shift: true };
+const defaults = { car: 'metris2021', engine: 'turbo4', vol: 0.8, pitch: 0.85, rasp: 0.4, burble: 0.6, bass: 8, bg: false, startup: true, shift: true };
 const saved = JSON.parse(localStorage.getItem('cfg') || '{}');
 if (!saved.car) delete saved.engine; // settings from before the car option: take the car's sound
-const cfg = Object.assign({}, defaults, saved);
+if (saved.sound !== 2) { delete saved.pitch; delete saved.rasp; delete saved.bg; } // new sound model: new defaults
+const cfg = Object.assign({}, defaults, saved, { sound: 2 });
 const car = () => CARS[cfg.car] || CARS.other;
 const saveCfg = () => localStorage.setItem('cfg', JSON.stringify(cfg));
 
@@ -56,12 +57,35 @@ function setRpmSample(r) {
 // ---------- audio ----------
 const A = { ctx: null, node: null, dest: null, el: $('#sink') };
 
+// EQ for weight, a short synthetic "exhaust/cabin" reverb for body, then a limiter
+function masterChain(ctx, src) {
+  const eq = (type, frequency, gain, Q) => {
+    const f = ctx.createBiquadFilter();
+    f.type = type; f.frequency.value = frequency; f.gain.value = gain; if (Q) f.Q.value = Q;
+    return f;
+  };
+  const hp = eq('highpass', 28, 0), bass = eq('lowshelf', 130, cfg.bass), mid = eq('peaking', 2400, -4, 0.8), top = eq('highshelf', 4500, -8);
+  src.connect(hp).connect(bass).connect(mid).connect(top);
+  const len = Math.floor(ctx.sampleRate * 0.22), ir = ctx.createBuffer(2, len, ctx.sampleRate);
+  for (let ch = 0; ch < 2; ch++) {
+    const d = ir.getChannelData(ch);
+    let lp = 0;
+    for (let i = 0; i < len; i++) { lp += 0.12 * (Math.random() * 2 - 1 - lp); d[i] = lp * Math.exp(-i / (len * 0.22)); }
+  }
+  const verb = ctx.createConvolver(), wet = ctx.createGain(), out = ctx.createDynamicsCompressor();
+  verb.buffer = ir; wet.gain.value = 0.35;
+  out.threshold.value = -10; out.knee.value = 8; out.ratio.value = 8; out.attack.value = 0.005; out.release.value = 0.12;
+  top.connect(out); top.connect(verb).connect(wet).connect(out);
+  return { bass, out };
+}
+
 async function initAudio() {
   if (A.ctx) { await A.ctx.resume(); return; }
   const ctx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
   await ctx.audioWorklet.addModule('engine-worklet.js');
   const node = new AudioWorkletNode(ctx, 'engine', { numberOfInputs: 0, outputChannelCount: [2] });
   A.ctx = ctx; A.node = node;
+  A.chain = masterChain(ctx, node);
   A.dest = ctx.createMediaStreamDestination();
   routeAudio();
   node.port.postMessage({ profile: cfg.engine });
@@ -75,19 +99,21 @@ async function initAudio() {
 
 function routeAudio() {
   if (!A.node) return;
-  A.node.disconnect();
+  const out = A.chain.out;
+  out.disconnect();
   if (cfg.bg) {
-    A.node.connect(A.dest);
+    out.connect(A.dest);
     A.el.srcObject = A.dest.stream;
     A.el.play().catch((e) => log('audio el: ' + e.message));
   } else {
     A.el.pause(); A.el.srcObject = null;
-    A.node.connect(A.ctx.destination);
+    out.connect(A.ctx.destination);
   }
 }
 
 function sendAudioSettings() {
   if (!A.node) return;
+  A.chain.bass.gain.value = cfg.bass;
   A.node.port.postMessage({ vol: cfg.vol, rasp: cfg.rasp, burble: cfg.burble });
 }
 
@@ -96,15 +122,26 @@ function setMute(m) {
   $('#mute').textContent = m ? 'Unmute' : 'Mute';
 }
 
+function showLink() {
+  const linked = !!(obd && obd.alive);
+  $('#connect').hidden = linked;
+  $('#allDevRow').hidden = linked;
+  $('#demo').hidden = linked;
+  $('#linked').hidden = !linked;
+  if (linked) $('#linked').textContent = (V.source === 'obd' ? '✓ Connected to ' : 'Connecting to ') + (obd.dev.name || 'reader');
+  $('#stop').hidden = !linked && !demo.on;
+}
+
 // 25 Hz: turn vehicle data into synth parameters
 function audioTick() {
+  showLink();
   const now = performance.now();
   // dead-reckon RPM between OBD samples
   let rpm = V.rpm;
   if (V.source === 'obd') {
     const since = Math.min(0.25, (now - V.rpmAt) / 1000);
     rpm = Math.max(0, V.rpm + V.rpmVel * since);
-    if (now - V.rpmAt > 3000) rpm = 0; // stale data -> silence
+    if (now - V.rpmAt > 900) rpm = 0; // no fresh RPM (engine off) -> silence
   }
   V.rpmShown = rpm;
 
@@ -338,6 +375,7 @@ async function pollLoop(my) {
   let n = 0;
   const fails = {};
   let i = 0, ok = 0;
+  let one = '1'; // "one reply expected": the reader answers without waiting for more
   while (my === session && obd.alive) {
     let pid = seq[i++ % seq.length];
     if (pid === 'slow') pid = slow[n++ % slow.length];
@@ -348,9 +386,10 @@ async function pollLoop(my) {
         if (v > 0) V.volts = v;
         continue;
       }
-      const r = await obd.send('01' + pid, 2500);
+      const r = await obd.send('01' + pid + one, 2500);
+      if (one && r.trim().endsWith('?')) { one = ''; continue; }
       const b = parsePid(r, pid);
-      if (!b) { fails[pid] = (fails[pid] || 0) + 1; if (pid === '0C') { setStatus('No RPM from car — ignition on / engine running?', 'warn'); await sleep(300); } continue; }
+      if (!b) { fails[pid] = (fails[pid] || 0) + 1; if (pid === '0C') { setRpmSample(0); V.rpmVel = 0; setStatus('No RPM from car — ignition on / engine running?', 'warn'); await sleep(300); } continue; }
       fails[pid] = 0;
       if (pid === '0C' && b.length >= 2) { setRpmSample((b[0] * 256 + b[1]) / 4); if (!ok++) setStatus('Live — ' + (obd.dev.name || 'reader'), 'ok'); }
       else if (pid === '0D') V.speed = b[0];
@@ -457,7 +496,7 @@ sel.onchange = () => {
   A.node && A.node.port.postMessage({ profile: cfg.engine });
 };
 
-[['vol', 'vol'], ['pitch', 'pitch'], ['rasp', 'rasp'], ['burble', 'burble']].forEach(([id, key]) => {
+[['vol', 'vol'], ['bass', 'bass'], ['pitch', 'pitch'], ['rasp', 'rasp'], ['burble', 'burble']].forEach(([id, key]) => {
   const el = $('#' + id);
   el.value = cfg[key];
   el.oninput = () => { cfg[key] = parseFloat(el.value); saveCfg(); sendAudioSettings(); };

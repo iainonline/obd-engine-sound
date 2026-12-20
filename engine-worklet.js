@@ -53,7 +53,7 @@ class EngineProcessor extends AudioWorkletProcessor {
     this.L = 2048; this.mask = 2047;
     this.b1 = new Float32Array(this.L); this.b2 = new Float32Array(this.L);
     this.w = 0; this.lp1 = 0; this.lp2 = 0;
-    this.l1 = 0; this.l2 = 0;
+    this.l1 = 0; this.l2 = 0; this.l3 = 0; this.n2 = 0;
     this.n1 = 0;
     this.dcIn = 0; this.dcOut = 0;
     this.popEnv = 0; this.popPh = 0;
@@ -80,7 +80,7 @@ class EngineProcessor extends AudioWorkletProcessor {
     if (init) { this.apply(init); if (init.rpm !== undefined) { this.rpm = init.rpm; this.eff = init.eff || 0; this.gain = init.gain || 0; } }
   }
 
-  fire(g, load, rpm) {
+  fire(g, load, rpm, late) {
     const P = this.p;
     let s = null;
     for (const q of this.pulses) if (q.t < 0) { s = q; break; }
@@ -88,8 +88,8 @@ class EngineProcessor extends AudioWorkletProcessor {
     const jit = P.idleJit * Math.max(0, 1 - rpm / 2600) + 0.04;
     const j = 1 + (Math.random() * 2 - 1) * jit;
     s.amp = g * (0.22 + 0.78 * load) * j;
-    s.w = Math.max(8, P.pulse * this.sr * (1.7 - 0.7 * load));
-    s.t = 0;
+    s.w = Math.max(8, P.pulse * 1.9 * this.sr * (1.6 - 0.6 * load));
+    s.t = late; // sub-sample position of the firing event
   }
 
   // electric motor, spaceship and jet: pitch follows RPM, level follows throttle
@@ -137,13 +137,13 @@ class EngineProcessor extends AudioWorkletProcessor {
     const rpmN = Math.min(1.4, rpm / 6500);
     const dps = rpm * 6 / sr; // crank degrees per sample
 
-    const fc = P.bright * (0.2 + 0.85 * Math.pow(load, 0.8)) * (0.65 + 0.5 * Math.min(1, rpmN));
+    const fc = P.bright * 0.6 * (0.25 + 0.85 * Math.pow(load, 0.8)) * (0.65 + 0.5 * Math.min(1, rpmN));
     const a = 1 - Math.exp(-TAU * Math.min(fc, sr * 0.45) / sr);
-    const D1 = Math.min(this.L - 2, Math.round(sr / P.pipes[0]));
-    const D2 = Math.min(this.L - 2, Math.round(sr / P.pipes[1]));
+    const D1 = Math.min(this.L - 2, Math.round(sr / (P.pipes[0] * 0.62)));
+    const D2 = Math.min(this.L - 2, Math.round(sr / (P.pipes[1] * 0.62)));
     const fb = P.fb;
-    const drive = P.drive * (0.55 + 0.9 * this.rasp);
-    const raspK = P.rasp * (0.3 + 1.4 * this.rasp);
+    const drive = P.drive * (0.35 + 0.7 * this.rasp);
+    const raspK = P.rasp * this.rasp * 0.7;
     const fireHz = rpm / 60 * P.cyl / 2;
     const phInc = TAU * fireHz / sr;
     const tw = P.thump;
@@ -168,7 +168,7 @@ class EngineProcessor extends AudioWorkletProcessor {
       if (rpm > 120) {
         for (let k = 0; k < P.ev.length; k++) {
           const ea = P.ev[k][0];
-          if (wrapped ? (ea > a0 || ea <= a1) : (ea > a0 && ea <= a1)) this.fire(P.ev[k][1], load, rpm);
+          if (wrapped ? (ea > a0 || ea <= a1) : (ea > a0 && ea <= a1)) this.fire(P.ev[k][1], load, rpm, ((a1 - ea + 720) % 720) / dps);
         }
       }
       this.angle = a1;
@@ -201,16 +201,19 @@ class EngineProcessor extends AudioWorkletProcessor {
       let body = exr * 0.45 + o1 * 0.32 + o2 * 0.25;
       this.l1 += a * (body - this.l1);
       this.l2 += a * (this.l1 - this.l2);
-      body = this.l2 * 1.5;
+      this.l3 += a * 1.6 > 1 ? this.l2 - this.l3 : a * 1.6 * (this.l2 - this.l3);
+      body = this.l3 * 1.7;
 
-      // --- firing-frequency body (tracks RPM exactly) ---
+      // --- firing-frequency body and sub-bass (tracks RPM exactly) ---
       const ph = TAU * P.cyl * a1 / 720;
-      const thump = (Math.sin(ph) * tw[0] + Math.sin(2 * ph + 0.6) * tw[1] + Math.sin(3 * ph + 1.3) * tw[2]) * thumpAmp * Math.min(1, rpm / 600);
+      const half = Math.sin(TAU * Math.max(1, P.cyl / 2) * a1 / 720); // one octave down
+      const thump = (Math.sin(ph) * (tw[0] + 0.25) + half * 0.45 + Math.sin(2 * ph + 0.6) * tw[1] * 0.6 + Math.sin(3 * ph + 1.3) * tw[2] * 0.3) * thumpAmp * Math.min(1, rpm / 600);
 
-      // --- intake noise ---
+      // --- exhaust gas turbulence and a little intake roar ---
       const nz = Math.random() * 2 - 1;
       this.n1 += 0.18 * (nz - this.n1);
-      s = body + thump * 0.55 + this.n1 * P.noise * (0.25 + load) * Math.min(1.2, rpmN) * 3.2;
+      this.n2 += 0.05 * (this.n1 - this.n2);
+      s = body + thump * 0.6 + this.n2 * ex * 2.2 + this.n2 * P.noise * (0.2 + load) * Math.min(1.2, rpmN) * 2.2;
 
       // --- turbo whistle & blow-off ---
       if (turboOn) {
@@ -252,7 +255,7 @@ class EngineProcessor extends AudioWorkletProcessor {
       const dc = s - this.dcIn + 0.995 * this.dcOut;
       this.dcIn = s; this.dcOut = dc;
       let y = Math.tanh(dc * drive * 0.65) * this.vol * this.gain;
-      if (y !== y) { y = 0; this.dcOut = 0; this.l1 = this.l2 = this.lp1 = this.lp2 = 0; this.b1.fill(0); this.b2.fill(0); }
+      if (y !== y) { y = 0; this.dcOut = 0; this.l1 = this.l2 = this.l3 = this.lp1 = this.lp2 = 0; this.b1.fill(0); this.b2.fill(0); }
       out[0][i] = y;
       if (out[1]) out[1][i] = y;
     }
