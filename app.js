@@ -20,13 +20,14 @@ const CARS = {
 };
 
 // ---------- settings ----------
-const defaults = { car: 'metris2021', engine: 'v8real', vol: 0.8, pitch: 0.85, rasp: 0.4, burble: 0.6, bass: 8, reverse: true, bg: false, startup: false, shifts: 'sport' };
+const defaults = { car: 'metris2021', engine: 'v8real', vol: 0.8, pitch: 0.85, rasp: 0.4, burble: 0, bass: 8, reverse: true, bg: false, startup: false, shifts: 'off' };
 const saved = JSON.parse(localStorage.getItem('cfg') || '{}');
 if (!saved.car) delete saved.engine; // settings from before the car option: take the car's sound
 if (!(saved.sound >= 2)) { delete saved.pitch; delete saved.rasp; delete saved.bg; } // new sound model: new defaults
 if (saved.sound !== 3) delete saved.engine; // switch to the recorded sounds once
 if (!saved.quiet) delete saved.startup; // start-up sound is now off unless you turn it on
-const cfg = Object.assign({}, defaults, saved, { sound: 3, quiet: 1 });
+if (!saved.plain) { delete saved.burble; delete saved.shifts; delete saved.pitch; delete saved.bass; } // back to the first recorded sound, once
+const cfg = Object.assign({}, defaults, saved, { sound: 3, quiet: 1, plain: 1 });
 const car = () => CARS[cfg.car] || CARS.other;
 const saveCfg = () => localStorage.setItem('cfg', JSON.stringify(cfg));
 
@@ -318,8 +319,9 @@ function audioTick() {
     });
     // the train chuffs with road speed, not engine revs
     const voiceRpm = cfg.engine === 'train' && V.speed !== null ? Math.min(4600, 850 + kmh * 42) : rpm;
-    A.sampler.update({ rpm: voiceRpm + extra, eff: Math.max(tone, extra / 1400), on: recorded && !V.muted && !!V.source && rpm > 200,
-      vol: cfg.vol * cruise * (rev.on ? 0.5 : 1), pitch: cfg.pitch / 0.85, burble: V.burbleAmt * cfg.burble });
+    const asRecorded = cfg.engine === 'v8real' || cfg.engine === 't4real';
+    A.sampler.update({ rpm: voiceRpm + extra, eff: Math.max(asRecorded ? eff : tone, extra / 1400), on: recorded && !V.muted && !!V.source && rpm > 200,
+      vol: cfg.vol * (asRecorded ? 1 : cruise) * (rev.on ? 0.5 : 1), pitch: cfg.pitch / 0.85, burble: V.burbleAmt * cfg.burble });
   }
 }
 
