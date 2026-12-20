@@ -228,7 +228,11 @@ async function connectObd() {
   await initAudio();
   let dev;
   try {
-    dev = await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: BLE_SERVICES });
+    const which = $('#allDev').checked
+      ? { acceptAllDevices: true }
+      : { filters: ['vLinker', 'VLinker', 'V-LINK', 'Vlink', 'IOS-Vlink', 'Android-Vlink', 'OBD'].map((namePrefix) => ({ namePrefix })) };
+    dev = await navigator.bluetooth.requestDevice({ ...which, optionalServices: BLE_SERVICES });
+    log('picked: ' + (dev.name || '(no name)'));
   } catch (e) { log('chooser: ' + e.message); return; }
   const my = ++session;
   const attempt = async (n) => {
@@ -252,7 +256,11 @@ async function connectObd() {
     pollLoop(my);
   } catch (e) {
     log('connect: ' + e.message);
-    setStatus('Connect failed: ' + e.message, 'err');
+    const name = dev.name || 'unnamed device';
+    setStatus(/no services/i.test(e.message)
+      ? `"${name}" has no reader channel. If there is another vLinker entry, try that one.`
+      : `Connect to "${name}" failed: ${e.message}`, 'err');
+    if (obd) obd.disconnect();
   }
 }
 
